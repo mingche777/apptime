@@ -206,7 +206,7 @@ fn run_live(resolver: &ProcessResolver, seconds: u64) {
 
         let fg = sample.foreground.process().map(|(n, p)| (p, n.to_string()));
         println!(
-            "t={:>5}ms state={:<6} fg={:<38} idle={:>6}ms locked={} media_raw={} confirmed_media={} cur={:?}",
+            "t={:>5}ms state={:<6} fg={:<38} idle={:>6}ms locked={} media_raw={} confirmed_media={} open={:?}",
             sample.at.as_ms(),
             sm.state().as_str(),
             fmt_fg(&sample.foreground),
@@ -214,7 +214,7 @@ fn run_live(resolver: &ProcessResolver, seconds: u64) {
             sample.locked,
             sample.media_playing_raw,
             sm.media_confirmed(),
-            sm.current_process()
+            sm.open_process_names()
         );
 
         // 指标：每 2 个 tick（2s）刷新一次

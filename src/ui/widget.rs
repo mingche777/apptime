@@ -10,7 +10,8 @@
 //! - 内容：当前前台进程（显示名/进程名/分组）+ 本次/今日已用 + 今日总时长 + Top N 进程；
 //! - 交互：空白区拖动（位置保存到 config.toml）、拖四边/四角缩放（尺寸保存到 config.toml）、
 //!   右键菜单（暂停/继续、打开主面板、任务管理器跳转、隐藏、置顶/置底切换、重置大小）、
-//!   双击进程/列表项跳转任务管理器、双击空白打开主面板；状态显示 Active/Idle/媒体播放中/已暂停；每秒最多重绘一次。
+//!   双击进程/列表项跳转任务管理器、双击空白打开主面板；状态显示计时中/空闲中（仍在计时）/媒体播放中/已暂停；
+//!   自 1.3.0 起运行即计入（所有运行中的用户进程并行累计，可重叠）；每秒最多重绘一次。
 
 use std::ffi::c_void;
 
@@ -603,8 +604,24 @@ fn draw_widget(app: &mut App, hdc: HDC, w: i32, h: i32) {
         super::state_color(live.state, live.media_playing),
     );
     let state_text = state_label(live.state, live.media_playing);
-    let state_rc = rect(pad + dot_r * 2 + app.scale(6), y, w - pad, y + header_h);
+    let state_x = pad + dot_r * 2 + app.scale(6);
+    let state_rc = rect(state_x, y, w - pad, y + header_h);
     draw_text(hdc, state_text, &state_rc, text_muted, DT_LEFT, font_small);
+    // 新计时口径说明（宽度足够时右对齐显示在状态行右侧）
+    let state_w = text_width(hdc, state_text, font_small);
+    let note_w = text_width(hdc, crate::live::TIMING_NOTE, font_small);
+    if w - pad * 2 - state_w - app.scale(12) >= note_w {
+        let note_left = (w - pad - note_w - app.scale(2)).max(state_x + state_w + app.scale(12));
+        let note_rc = rect(note_left, y, w - pad, y + header_h);
+        draw_text(
+            hdc,
+            crate::live::TIMING_NOTE,
+            &note_rc,
+            text_muted,
+            DT_RIGHT,
+            font_small,
+        );
+    }
     y += header_h + app.scale(4);
 
     // 2) 当前前台进程
@@ -671,18 +688,37 @@ fn draw_widget(app: &mut App, hdc: HDC, w: i32, h: i32) {
     fill_rect(hdc, &rect(pad, y, w - pad, y + 1), border);
     y += 1;
 
-    // 3) 今日合计
+    // 3) 今日合计（并行累计可能很大，按可用宽度自动降字号避免截断）
     let total_h = app.scale(38);
-    let total_label = rect(pad, y, w / 2, y + total_h);
-    draw_text(hdc, "今日合计", &total_label, text_muted, DT_LEFT, font_ui);
-    let total_val = rect(w / 2, y, w - pad, y + total_h);
+    let total_label_text = "今日合计";
+    let label_w = text_width(hdc, total_label_text, font_ui);
+    let total_label = rect(pad, y, pad + label_w + app.scale(4), y + total_h);
     draw_text(
         hdc,
-        &format_duration(live.today_total_s),
+        total_label_text,
+        &total_label,
+        text_muted,
+        DT_LEFT,
+        font_ui,
+    );
+    let total_text = format_duration(live.today_total_s);
+    let val_left = pad + label_w + app.scale(12);
+    let val_avail = (w - pad - val_left).max(app.scale(40));
+    let mut total_font = app.fonts.big;
+    if text_width(hdc, &total_text, total_font) > val_avail {
+        total_font = app.fonts.title;
+    }
+    if text_width(hdc, &total_text, total_font) > val_avail {
+        total_font = app.fonts.ui;
+    }
+    let total_val = rect(val_left, y, w - pad, y + total_h);
+    draw_text(
+        hdc,
+        &total_text,
         &total_val,
         text_main,
         DT_RIGHT,
-        app.fonts.big,
+        total_font,
     );
     y += total_h;
     fill_rect(hdc, &rect(pad, y, w - pad, y + 1), border);

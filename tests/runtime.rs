@@ -1,10 +1,12 @@
-//! M3 运行时核心测试：`TrackerCore` 把采样状态机、今日累计、写缓冲、实时状态与存储接线。
-//! 覆盖：实时时长逐秒增长、切换/暂停/恢复/退出落库、启动基线恢复、跨日切分、空闲截断。
+//! v1.3.0 运行时核心测试：`TrackerCore` 的"运行即计入"多进程并行累计、空闲仍计入、
+//! 锁屏停止、系统进程排除、实时状态叠加、暂停/恢复/退出落库、启动基线、跨日切分、清空与导出。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use apptime::config::Config;
-use apptime::domain::model::{Foreground, MonoTime, ProcessMetricInput, Sample, SessionState};
+use apptime::domain::model::{
+    Foreground, MonoTime, ProcessGroupKind, ProcessMetricInput, Sample, SessionState,
+};
 use apptime::domain::process_resolver::ProcessResolver;
 use apptime::domain::rules::default_process_rules;
 use apptime::domain::session_state::{local_day_string, TimingConfig};
@@ -25,11 +27,11 @@ fn fg_proc(pid: u32, name: &str) -> Foreground {
     }
 }
 
-fn sample(
+fn sample_full(
     at_ms: i64,
     wall_ms: i64,
-    offset_sec: i32,
     fg: Foreground,
+    running: &[&str],
     idle_ms: u32,
     locked: bool,
     suspended: bool,
@@ -37,13 +39,18 @@ fn sample(
     Sample {
         at: MonoTime(at_ms),
         wall_utc_ms: wall_ms,
-        local_offset_sec: offset_sec,
+        local_offset_sec: OFFSET,
         foreground: fg,
+        running_processes: running.iter().map(|s| s.to_string()).collect(),
         idle_ms,
         locked,
         suspended,
         media_playing_raw: false,
     }
+}
+
+fn sample(at_ms: i64, fg: Foreground, running: &[&str]) -> Sample {
+    sample_full(at_ms, T0_WALL_MS + at_ms, fg, running, 0, false, false)
 }
 
 fn resolver() -> ProcessResolver {
@@ -74,7 +81,16 @@ fn new_tracker(dir: &std::path::Path, live: LiveHandle, now_unix: i64) -> Tracke
     .expect("tracker")
 }
 
-fn daily_map(store: &Store, day: &str) -> std::collections::BTreeMap<String, i64> {
+fn metric(pid: u32, name: &str) -> ProcessMetricInput {
+    ProcessMetricInput {
+        pid,
+        name: name.to_string(),
+        cpu_pct: 1.0,
+        mem_bytes: 1024 * 1024,
+    }
+}
+
+fn daily_map(store: &Store, day: &str) -> BTreeMap<String, i64> {
     store
         .daily_stats(day)
         .unwrap()
@@ -84,87 +100,89 @@ fn daily_map(store: &Store, day: &str) -> std::collections::BTreeMap<String, i64
 }
 
 #[test]
-fn hot_config_updates_idle_threshold_and_exclusions() {
+fn hot_config_updates_idle_display_and_exclusions() {
     let dir = tempfile::tempdir().unwrap();
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
 
-    // t=0 正常前台
+    // t=0：chrome 与 QQMusic 同时运行
     t.observe(&sample(
         0,
-        T0_WALL_MS,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
+        &["chrome.exe", "QQMusic.exe"],
     ))
     .unwrap();
 
-    // 热更新：空闲阈值 60s → 2s；t=2000 时 idle=2500ms 应立即进入空闲（旧阈值下仍 Active）
+    // 热更新：空闲显示阈值 60s → 2s；t=2000 时 idle=2500ms 进入 Idle，但计时不中断
     let mut cfg = Config::default();
     cfg.general.idle_threshold_s = 2;
     t.apply_config(&cfg).unwrap();
-    t.observe(&sample(
+    t.observe(&sample_full(
         2000,
         T0_WALL_MS + 2000,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
+        &["chrome.exe", "QQMusic.exe"],
         2500,
         false,
         false,
     ))
     .unwrap();
     assert_eq!(t.state(), SessionState::Idle);
+    let l = t.publish_live(MonoTime(2000), T0_WALL_MS + 2000);
+    assert_eq!(l.current.as_ref().unwrap().elapsed_s, 2);
+    assert_eq!(l.today_total_s, 4, "空闲时两个进程各 2s，合计 4s");
 
-    // 热更新排除进程：chrome.exe 不出现在合并后的实时列表中
+    // 热更新排除进程：chrome.exe 关闭片段并停止累计，QQMusic 继续；列表也不再出现
     cfg.general.idle_threshold_s = 60;
     cfg.privacy.exclude_processes = vec!["chrome.exe".into()];
     t.apply_config(&cfg).unwrap();
+    t.observe(&sample(
+        3000,
+        fg_proc(100, "chrome.exe"),
+        &["chrome.exe", "QQMusic.exe"],
+    ))
+    .unwrap();
     let metrics = vec![
-        ProcessMetricInput {
-            pid: 100,
-            name: "chrome.exe".into(),
-            cpu_pct: 0.0,
-            mem_bytes: 1024,
-        },
-        ProcessMetricInput {
-            pid: 200,
-            name: "Code.exe".into(),
-            cpu_pct: 0.0,
-            mem_bytes: 2048,
-        },
+        metric(100, "chrome.exe"),
+        metric(200, "Code.exe"),
+        metric(300, "svchost.exe"),
     ];
     let rows = t.merge_rows(&metrics, &HashSet::new(), None, None);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].process_name, "Code.exe");
-
-    // 取消排除后恢复
+    let names: Vec<&str> = rows.iter().map(|r| r.process_name.as_str()).collect();
+    assert_eq!(names, vec!["Code.exe"], "排除项与系统进程都不在列表");
+    assert_eq!(t.today_duration_for("chrome.exe"), 3);
+    // QQMusic 仍在运行；4s 后 chrome 解排除从 4s 重新开启
     cfg.privacy.exclude_processes.clear();
     t.apply_config(&cfg).unwrap();
+    t.observe(&sample(
+        4000,
+        fg_proc(100, "chrome.exe"),
+        &["chrome.exe", "QQMusic.exe"],
+    ))
+    .unwrap();
     let rows = t.merge_rows(&metrics, &HashSet::new(), None, None);
-    assert_eq!(rows.len(), 2);
+    let names: Vec<&str> = rows.iter().map(|r| r.process_name.as_str()).collect();
+    assert_eq!(names, vec!["chrome.exe", "Code.exe"]);
+    t.shutdown(MonoTime(4000)).unwrap();
+    let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
+    let m = daily_map(t.store(), &day);
+    assert_eq!(m.get("chrome.exe"), Some(&3));
+    assert_eq!(m.get("qqmusic.exe"), Some(&4));
+    assert!(!m.contains_key("svchost.exe"));
 }
 
 #[test]
-fn live_durations_switch_pause_resume_shutdown_persist() {
+fn live_durations_all_running_overlap_pause_resume_shutdown_persist() {
     let dir = tempfile::tempdir().unwrap();
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live.clone(), T0_WALL_MS / 1000);
     let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
     assert_eq!(day, "2026-12-31");
 
-    // t=0：chrome 开始前台；此时活动片段刚开始，实时时长 0
-    let s0 = sample(
-        0,
-        T0_WALL_MS,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s0).unwrap();
+    // t=0：chrome 在前台，Code 在后台运行，svchost 为系统进程
+    let running = ["chrome.exe", "Code.exe", "svchost.exe"];
+    t.observe(&sample(0, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
     let l0 = t.publish_live(MonoTime(0), T0_WALL_MS);
     assert_eq!(l0.state, SessionState::Active);
     let cur = l0.current.as_ref().expect("current process");
@@ -172,166 +190,228 @@ fn live_durations_switch_pause_resume_shutdown_persist() {
     assert_eq!(cur.pid, 100);
     assert_eq!(cur.elapsed_s, 0);
     assert_eq!(l0.today_total_s, 0);
-    // 指标尚未刷新时补一条合成行，主列表立刻可见
-    let row = l0
-        .processes
-        .iter()
-        .find(|r| r.process_name == "chrome.exe")
-        .expect("synthetic row");
-    assert!(row.is_foreground);
-    assert_eq!(row.today_duration_s, 0);
 
-    // t=1000 / t=3000：同一进程，实时时长逐秒增长（不落库）
-    let s1 = sample(
-        1000,
-        T0_WALL_MS + 1000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s1).unwrap();
-    let l1 = t.publish_live(MonoTime(1000), T0_WALL_MS + 1000);
-    assert_eq!(l1.current.as_ref().unwrap().elapsed_s, 1);
-    assert_eq!(l1.today_total_s, 1);
-    let s3 = sample(
-        3000,
-        T0_WALL_MS + 3000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s3).unwrap();
-    let l3 = t.publish_live(MonoTime(3500), T0_WALL_MS + 3500);
-    // 3.5s → 向下取整 3s
-    assert_eq!(l3.current.as_ref().unwrap().elapsed_s, 3);
-    assert_eq!(l3.today_total_s, 3);
-    assert_eq!(l3.current.as_ref().unwrap().started_wall_utc_ms, T0_WALL_MS);
-
-    // t=4000 切到 Code.exe：chrome 片段 [0,4000) 关闭并计入今日账本（未 flush 也可实时显示）
-    let s4 = sample(
-        4000,
-        T0_WALL_MS + 4000,
-        OFFSET,
-        fg_proc(200, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s4).unwrap();
-    // 注入一行全量指标，验证同名 PID 归并 + 当前前台高亮 + 实时叠加
+    // 注入全量指标行（同名 chrome PID 归并；svchost 被过滤）
     let metrics = vec![
-        ProcessMetricInput {
-            pid: 100,
-            name: "chrome.exe".into(),
-            cpu_pct: 5.0,
-            mem_bytes: 300 * 1024 * 1024,
-        },
-        ProcessMetricInput {
-            pid: 101,
-            name: "chrome.exe".into(),
-            cpu_pct: 1.0,
-            mem_bytes: 100 * 1024 * 1024,
-        },
-        ProcessMetricInput {
-            pid: 200,
-            name: "Code.exe".into(),
-            cpu_pct: 2.0,
-            mem_bytes: 200 * 1024 * 1024,
-        },
-        ProcessMetricInput {
-            pid: 300,
-            name: "svchost.exe".into(),
-            cpu_pct: 0.1,
-            mem_bytes: 10 * 1024 * 1024,
-        },
+        metric(100, "chrome.exe"),
+        metric(101, "chrome.exe"),
+        metric(200, "Code.exe"),
+        metric(300, "svchost.exe"),
     ];
     let mut visible = HashSet::new();
     visible.insert(200u32);
-    let rows = resolver().merge_rows(&metrics, &visible, Some(200), Some("Code.exe"));
-    t.set_metrics_rows(rows, 1.5, 4, T0_WALL_MS + 4000);
-    let l4 = t.publish_live(MonoTime(5000), T0_WALL_MS + 5000);
-    assert_eq!(l4.state, SessionState::Active);
-    let cur4 = l4.current.as_ref().unwrap();
-    assert_eq!(cur4.name, "Code.exe");
-    assert_eq!(cur4.elapsed_s, 1); // 4000→5000
-                                   // 今日总时长 = 已关闭 chrome 4s + 当前 Code 1s
-    assert_eq!(l4.today_total_s, 5);
-    let chrome_row = l4
+    let rows = t.merge_rows(&metrics, &visible, Some(100), Some("chrome.exe"));
+    assert_eq!(rows.len(), 2);
+    t.set_metrics_rows(rows, 1.5, 4, T0_WALL_MS);
+
+    // t=1000 仍在运行；在 1500ms 发布：两个进程各 1s，合计 2s（可重叠，大于经过时间 1.5s）
+    t.observe(&sample(1000, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    let l1 = t.publish_live(MonoTime(1500), T0_WALL_MS + 1500);
+    assert_eq!(l1.current.as_ref().unwrap().elapsed_s, 1);
+    assert_eq!(l1.today_total_s, 2);
+    let chrome_row = l1
         .processes
         .iter()
         .find(|r| r.process_name == "chrome.exe")
         .unwrap();
-    assert!(!chrome_row.is_foreground);
-    assert_eq!(chrome_row.today_duration_s, 4);
-    assert_eq!(chrome_row.pids.len(), 2);
-    assert_eq!(chrome_row.cpu_pct, 6.0);
-    assert_eq!(chrome_row.mem_bytes, 400 * 1024 * 1024);
-    let code_row = l4
+    let code_row = l1
         .processes
         .iter()
         .find(|r| r.process_name == "Code.exe")
         .unwrap();
-    assert!(code_row.is_foreground);
+    assert_eq!(chrome_row.today_duration_s, 1);
     assert_eq!(code_row.today_duration_s, 1);
-    assert!(code_row.pids[0].is_foreground);
-    assert_eq!(l4.metrics_updated_wall_ms, T0_WALL_MS + 4000);
-    assert_eq!(l4.process_snapshot_ms, 1.5);
-    assert_eq!(l4.process_count, 4);
-    assert_eq!(l4.last_switch_wall_ms, T0_WALL_MS + 4000);
-    // 未 flush 前库里还没有日汇总
-    assert!(daily_map(t.store(), &day).is_empty());
-
-    // 暂停：t=6000 关闭 Code 片段（4000→6000 = 2s），关键事件立即 flush
-    t.pause(MonoTime(6000)).unwrap();
-    let l5 = t.publish_live(MonoTime(6000), T0_WALL_MS + 6000);
-    assert_eq!(l5.state, SessionState::Paused);
-    assert!(l5.current.is_none());
-    assert_eq!(l5.today_total_s, 6);
+    assert!(chrome_row.is_foreground);
+    assert!(!code_row.is_foreground);
+    assert_eq!(chrome_row.pids.len(), 2);
     assert_eq!(
-        l5.processes
-            .iter()
-            .find(|r| r.process_name == "Code.exe")
-            .unwrap()
-            .today_duration_s,
-        2
+        l1.processes.get(1).unwrap().group_kind,
+        ProcessGroupKind::App
     );
+
+    // t=3000 前台切到 Code.exe：两者仍在运行，chrome 不切分；两者各 3s，合计 6s
+    t.observe(&sample(3000, fg_proc(200, "Code.exe"), &running))
+        .unwrap();
+    let l3 = t.publish_live(MonoTime(3000), T0_WALL_MS + 3000);
+    assert_eq!(l3.current.as_ref().unwrap().name, "Code.exe");
+    assert_eq!(l3.current.as_ref().unwrap().elapsed_s, 3);
+    assert_eq!(l3.current.as_ref().unwrap().today_duration_s, 3);
+    assert_eq!(l3.today_total_s, 6);
+    let chrome_row = l3
+        .processes
+        .iter()
+        .find(|r| r.process_name == "chrome.exe")
+        .unwrap();
+    let code_row = l3
+        .processes
+        .iter()
+        .find(|r| r.process_name == "Code.exe")
+        .unwrap();
+    assert!(!chrome_row.is_foreground);
+    assert_eq!(chrome_row.today_duration_s, 3);
+    assert!(code_row.is_foreground);
+    assert_eq!(code_row.today_duration_s, 3);
+    assert_eq!(l3.last_switch_wall_ms, T0_WALL_MS + 3000);
+    assert!(
+        daily_map(t.store(), &day).is_empty(),
+        "未 flush 前库里还没有日汇总"
+    );
+
+    // 暂停：t=4000 关闭两个进程片段（各 4s），立即 flush 落库
+    t.pause(MonoTime(4000)).unwrap();
+    let l4 = t.publish_live(MonoTime(4000), T0_WALL_MS + 4000);
+    assert_eq!(l4.state, SessionState::Paused);
+    assert!(l4.current.is_none());
+    assert_eq!(l4.today_total_s, 8);
+    for name in ["chrome.exe", "Code.exe"] {
+        let r = l4
+            .processes
+            .iter()
+            .find(|r| r.process_name == name)
+            .unwrap();
+        assert_eq!(r.today_duration_s, 4);
+    }
     assert_eq!(t.pending_segments(), 0);
     let m = daily_map(t.store(), &day);
     assert_eq!(m.get("chrome.exe"), Some(&4));
-    assert_eq!(m.get("code.exe"), Some(&2));
+    assert_eq!(m.get("code.exe"), Some(&4));
+    assert!(!m.contains_key("svchost.exe"));
 
-    // 恢复后 t=7000 重新开始 chrome，t=9000 退出：新片段 2s 落库
+    // 恢复后 5000→8000 退出：两个进程各新增 3s
     t.resume();
-    let s7 = sample(
-        7000,
-        T0_WALL_MS + 7000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s7).unwrap();
-    let l6 = t.publish_live(MonoTime(8000), T0_WALL_MS + 8000);
-    assert_eq!(l6.state, SessionState::Active);
-    assert_eq!(l6.current.as_ref().unwrap().name, "chrome.exe");
-    assert_eq!(l6.today_total_s, 7); // 6 + 1
-    t.shutdown(MonoTime(9000)).unwrap();
+    t.observe(&sample(5000, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    t.observe(&sample(7000, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    let l7 = t.publish_live(MonoTime(8000), T0_WALL_MS + 8000);
+    assert_eq!(l7.today_total_s, 14);
+    t.shutdown(MonoTime(8000)).unwrap();
     assert_eq!(t.pending_segments(), 0);
     let m = daily_map(t.store(), &day);
-    assert_eq!(m.get("chrome.exe"), Some(&6)); // 4 + 2
-    assert_eq!(m.get("code.exe"), Some(&2));
-    // 正常退出清除了 run_marker
+    assert_eq!(m.get("chrome.exe"), Some(&7));
+    assert_eq!(m.get("code.exe"), Some(&7));
     assert!(t.store().meta_get(META_RUN_MARKER).unwrap().is_none());
     assert_eq!(t.today_day(), day);
-    // 进程元数据：首次成为前台时写入了 process 表
     let p = t.store().get_process_by_name("Code.exe").unwrap().unwrap();
     assert_eq!(p.group_kind, "app");
     assert_eq!(p.display_name.as_deref(), Some("Visual Studio Code"));
+}
+
+#[test]
+fn background_qqmusic_accumulates_while_foreground_code_and_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = LiveHandle::new();
+    let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
+    let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
+    let running = [
+        "Code.exe",
+        "QQMusic.exe",
+        "svchost.exe",
+        "csrss.exe",
+        "dwm.exe",
+        "System",
+        "System Idle Process",
+        "Registry",
+        "Memory Compression",
+    ];
+    let metrics: Vec<ProcessMetricInput> = vec![
+        metric(200, "Code.exe"),
+        metric(400, "QQMusic.exe"),
+        metric(100, "svchost.exe"),
+        metric(101, "csrss.exe"),
+        metric(102, "dwm.exe"),
+        metric(4, "System"),
+        metric(0, "System Idle Process"),
+        metric(103, "Registry"),
+        metric(104, "Memory Compression"),
+    ];
+    // 合并列表：仅用户应用 Code/QQMusic，系统进程全部不出现
+    let rows = t.merge_rows(&metrics, &HashSet::new(), Some(200), Some("Code.exe"));
+    let names: Vec<&str> = rows.iter().map(|r| r.process_name.as_str()).collect();
+    assert_eq!(names, vec!["Code.exe", "QQMusic.exe"]);
+    t.set_metrics_rows(rows, 1.0, metrics.len(), T0_WALL_MS);
+
+    // QQMusic 始终在后台播放，前台是 Code.exe；用户空闲（idle 120s）仍照常计时
+    t.observe(&sample_full(
+        0,
+        T0_WALL_MS,
+        fg_proc(200, "Code.exe"),
+        &running,
+        0,
+        false,
+        false,
+    ))
+    .unwrap();
+    t.observe(&sample_full(
+        5000,
+        T0_WALL_MS + 5000,
+        fg_proc(200, "Code.exe"),
+        &running,
+        120_000,
+        false,
+        false,
+    ))
+    .unwrap();
+    let l = t.publish_live(MonoTime(5000), T0_WALL_MS + 5000);
+    assert_eq!(l.state, SessionState::Idle);
+    assert_eq!(l.current.as_ref().unwrap().name, "Code.exe");
+    let qq = l
+        .processes
+        .iter()
+        .find(|r| r.process_name == "QQMusic.exe")
+        .expect("QQMusic 行");
+    assert_eq!(qq.display_name, "QQ音乐");
+    assert!(!qq.is_foreground);
+    assert_eq!(qq.today_duration_s, 5);
+    let code = l
+        .processes
+        .iter()
+        .find(|r| r.process_name == "Code.exe")
+        .unwrap();
+    assert_eq!(code.today_duration_s, 5);
+    assert_eq!(l.today_total_s, 10, "两个进程各 5s 重叠累计");
+    for sys_name in [
+        "svchost.exe",
+        "csrss.exe",
+        "dwm.exe",
+        "System",
+        "System Idle Process",
+        "Registry",
+        "Memory Compression",
+    ] {
+        assert!(
+            !l.processes.iter().any(|r| r.process_name == sys_name),
+            "系统进程 {sys_name} 不应出现在列表"
+        );
+    }
+
+    // 再运行 3s 后退出：QQMusic 与 Code 各 8s；DB 中不含任何系统进程
+    t.observe(&sample_full(
+        8000,
+        T0_WALL_MS + 8000,
+        fg_proc(200, "Code.exe"),
+        &running,
+        120_000,
+        false,
+        false,
+    ))
+    .unwrap();
+    t.shutdown(MonoTime(8000)).unwrap();
+    let m = daily_map(t.store(), &day);
+    assert_eq!(m.get("qqmusic.exe"), Some(&8));
+    assert_eq!(m.get("code.exe"), Some(&8));
+    for sys_key in [
+        "svchost.exe",
+        "csrss.exe",
+        "dwm.exe",
+        "system",
+        "system idle process",
+        "registry",
+        "memory compression",
+    ] {
+        assert!(!m.contains_key(sys_key), "系统进程 {sys_key} 不应计费");
+    }
 }
 
 #[test]
@@ -355,41 +435,39 @@ fn startup_loads_today_baseline_from_store() {
     }
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
-    // 发布日期内无当前进程时，今日总时长来自启动基线
     let l = t.publish_live(MonoTime(0), T0_WALL_MS);
     assert_eq!(l.today_day, day);
     assert_eq!(l.today_total_s, 10);
     assert!(l.current.is_none());
-    // 查询账本
     assert_eq!(t.today_duration_for("chrome.exe"), 10);
-    assert_eq!(t.today_total_s(), 10);
 
-    // 再叠加新片段：基线与新片段累加
-    let s0 = sample(
+    // 再叠加新片段：chrome 基线 10s + 实时 2s，Code 实时 2s
+    let metrics = vec![metric(100, "chrome.exe"), metric(200, "Code.exe")];
+    let rows = t.merge_rows(&metrics, &HashSet::new(), Some(200), Some("Code.exe"));
+    t.set_metrics_rows(rows, 1.0, 2, T0_WALL_MS);
+    t.observe(&sample(
         0,
-        T0_WALL_MS,
-        OFFSET,
         fg_proc(100, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s0).unwrap();
-    let s1 = sample(
+        &["chrome.exe", "Code.exe"],
+    ))
+    .unwrap();
+    t.observe(&sample(
         2000,
-        T0_WALL_MS + 2000,
-        OFFSET,
         fg_proc(100, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s1).unwrap();
+        &["chrome.exe", "Code.exe"],
+    ))
+    .unwrap();
     let l2 = t.publish_live(MonoTime(2000), T0_WALL_MS + 2000);
-    assert_eq!(l2.today_total_s, 12);
+    assert_eq!(l2.today_total_s, 14);
+    let chrome = l2
+        .processes
+        .iter()
+        .find(|r| r.process_name == "chrome.exe")
+        .unwrap();
+    assert_eq!(chrome.today_duration_s, 12);
     t.shutdown(MonoTime(2000)).unwrap();
     let m = daily_map(t.store(), &day);
-    assert_eq!(m.get("chrome.exe"), Some(&10));
+    assert_eq!(m.get("chrome.exe"), Some(&12));
     assert_eq!(m.get("code.exe"), Some(&2));
 }
 
@@ -405,53 +483,124 @@ fn day_rollover_splits_at_midnight_and_switches_ledger() {
         resolver(),
         TimingConfig::default(),
         OFFSET,
-        t0_wall / 1000 - 10, // 启动时 day = 2026-12-31（23:59:48 本地）
+        t0_wall / 1000 - 10,
         live,
         None,
     )
     .unwrap();
     assert_eq!(t.today_day(), "2026-12-31");
+    let running = ["chrome.exe", "QQMusic.exe"];
+    let metrics = vec![metric(100, "chrome.exe"), metric(400, "QQMusic.exe")];
+    let rows = t.merge_rows(&metrics, &HashSet::new(), None, None);
+    t.set_metrics_rows(rows, 1.0, 2, t0_wall);
 
-    let s0 = sample(
+    t.observe(&sample_full(
         0,
         t0_wall,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
+        &running,
         0,
         false,
         false,
-    );
-    t.observe(&s0).unwrap();
-    let s1 = sample(
+    ))
+    .unwrap();
+    t.observe(&sample_full(
         1000,
         t0_wall + 1000,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
+        &running,
         0,
         false,
         false,
-    );
-    t.observe(&s1).unwrap();
+    ))
+    .unwrap();
     // 跨过午夜：t=2000 对应当地 2027-01-01 00:00:00
-    let s2 = sample(
+    t.observe(&sample_full(
         2000,
         t0_wall + 2000,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
+        &running,
         0,
         false,
         false,
-    );
-    t.observe(&s2).unwrap();
+    ))
+    .unwrap();
     let l = t.publish_live(MonoTime(3000), t0_wall + 3000);
     assert_eq!(t.today_day(), "2027-01-01");
     assert_eq!(l.today_day, "2027-01-01");
-    // 旧日 2s 归旧日账本；新的一天从 00:00:00 重新开始，当前片段 1s
-    assert_eq!(l.today_total_s, 1);
+    // 旧日两个进程各 2s；新的一天从 00:00:00 重新打开，两个进程各 1s
+    assert_eq!(l.today_total_s, 2);
     assert_eq!(t.today_duration_for("chrome.exe"), 0);
     let cur = l.current.as_ref().unwrap();
     assert_eq!(cur.elapsed_s, 1);
     assert_eq!(cur.started_wall_utc_ms, t0_wall + 2000);
+    let qq = l
+        .processes
+        .iter()
+        .find(|r| r.process_name == "QQMusic.exe")
+        .unwrap();
+    assert_eq!(qq.today_duration_s, 1);
+
+    t.shutdown(MonoTime(4000)).unwrap();
+    let old_day = daily_map(t.store(), "2026-12-31");
+    let new_day = daily_map(t.store(), "2027-01-01");
+    assert_eq!(old_day.get("chrome.exe"), Some(&2));
+    assert_eq!(old_day.get("qqmusic.exe"), Some(&2));
+    assert_eq!(new_day.get("chrome.exe"), Some(&2));
+    assert_eq!(new_day.get("qqmusic.exe"), Some(&2));
+}
+
+#[test]
+fn day_rollover_carries_post_midnight_part_into_new_ledger() {
+    // 2026-12-31 23:59:58 +08:00，下一帧在 00:00:01 才到（采样跨过午夜 1s，无异常间隔）
+    let t0_wall = T0_WALL_MS + (13 * 3600 + 59 * 60 + 58) * 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let live = LiveHandle::new();
+    let mut t = TrackerCore::new(
+        open_writer(dir.path()),
+        resolver(),
+        TimingConfig::default(),
+        OFFSET,
+        t0_wall / 1000 - 10,
+        live,
+        None,
+    )
+    .unwrap();
+    t.observe(&sample_full(
+        0,
+        t0_wall,
+        fg_proc(100, "chrome.exe"),
+        &["chrome.exe"],
+        0,
+        false,
+        false,
+    ))
+    .unwrap();
+    t.observe(&sample_full(
+        1000,
+        t0_wall + 1000,
+        fg_proc(100, "chrome.exe"),
+        &["chrome.exe"],
+        0,
+        false,
+        false,
+    ))
+    .unwrap();
+    // 本地 00:00:01：旧片段拆成旧日 2s + 新日 1s，新日 1s 需立即进入新账本
+    t.observe(&sample_full(
+        3000,
+        t0_wall + 3000,
+        fg_proc(100, "chrome.exe"),
+        &["chrome.exe"],
+        0,
+        false,
+        false,
+    ))
+    .unwrap();
+    let l = t.publish_live(MonoTime(4000), t0_wall + 4000);
+    assert_eq!(t.today_day(), "2027-01-01");
+    assert_eq!(l.today_total_s, 2, "新日已落账 1s + 当前打开片段 1s = 2s");
+    assert_eq!(l.current.as_ref().unwrap().elapsed_s, 1);
 
     t.shutdown(MonoTime(4000)).unwrap();
     let old_day = daily_map(t.store(), "2026-12-31");
@@ -461,80 +610,66 @@ fn day_rollover_splits_at_midnight_and_switches_ledger() {
 }
 
 #[test]
-fn idle_and_lock_truncate_and_clear_current() {
+fn idle_continues_and_lock_stops_growth() {
     let dir = tempfile::tempdir().unwrap();
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
-    // 0s 开始 chrome
-    let s0 = sample(
-        0,
-        T0_WALL_MS,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s0).unwrap();
-    let s1 = sample(
-        1000,
-        T0_WALL_MS + 1000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s1).unwrap();
-    // 2s 时进入空闲（阈值 60s）：关闭 chrome 片段 2s，状态 Idle，无当前进程
-    let s2 = sample(
+    let running = ["chrome.exe", "QQMusic.exe"];
+    t.observe(&sample(0, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    t.observe(&sample(1000, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    // 2s 进入空闲：仍计入
+    t.observe(&sample_full(
         2000,
         T0_WALL_MS + 2000,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
+        &running,
         61_000,
         false,
         false,
-    );
-    t.observe(&s2).unwrap();
-    let l = t.publish_live(MonoTime(3000), T0_WALL_MS + 3000);
-    assert_eq!(l.state, SessionState::Idle);
-    assert!(l.current.is_none());
-    assert_eq!(l.today_total_s, 2);
+    ))
+    .unwrap();
+    let l_idle = t.publish_live(MonoTime(3000), T0_WALL_MS + 3000);
+    assert_eq!(l_idle.state, SessionState::Idle);
+    assert_eq!(l_idle.today_total_s, 6, "空闲期间两个进程各 3s 持续增长");
+    assert!(l_idle.current.is_some());
 
-    // 3s 恢复输入，重新打开 chrome 片段
-    let s3 = sample(
-        3000,
-        T0_WALL_MS + 3000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s3).unwrap();
-    let l2 = t.publish_live(MonoTime(4000), T0_WALL_MS + 4000);
-    assert_eq!(l2.state, SessionState::Active);
-    assert_eq!(l2.today_total_s, 3);
-
-    // 4s 锁屏：关闭片段，状态 Locked
-    let s4 = sample(
+    // 4s 锁屏：关闭两个片段（各 4s），之后不再增长
+    t.observe(&sample_full(
         4000,
         T0_WALL_MS + 4000,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
-        0,
+        &running,
+        61_000,
         true,
         false,
-    );
-    t.observe(&s4).unwrap();
-    let l3 = t.publish_live(MonoTime(4500), T0_WALL_MS + 4500);
-    assert_eq!(l3.state, SessionState::Locked);
-    assert!(l3.current.is_none());
-    assert_eq!(l3.today_total_s, 3);
-    t.shutdown(MonoTime(5000)).unwrap();
+    ))
+    .unwrap();
+    let l_locked = t.publish_live(MonoTime(5000), T0_WALL_MS + 5000);
+    assert_eq!(l_locked.state, SessionState::Locked);
+    assert!(l_locked.current.is_none());
+    assert_eq!(l_locked.today_total_s, 8);
+    // 7s 仍锁屏：总时长保持 8s 不增长
+    t.observe(&sample_full(
+        7000,
+        T0_WALL_MS + 7000,
+        fg_proc(100, "chrome.exe"),
+        &running,
+        61_000,
+        true,
+        false,
+    ))
+    .unwrap();
+    let l_locked2 = t.publish_live(MonoTime(8000), T0_WALL_MS + 8000);
+    assert_eq!(l_locked2.state, SessionState::Locked);
+    assert_eq!(l_locked2.today_total_s, 8, "锁屏期间不增长");
+
+    t.shutdown(MonoTime(8000)).unwrap();
     let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
-    assert_eq!(daily_map(t.store(), &day).get("chrome.exe"), Some(&3));
+    let m = daily_map(t.store(), &day);
+    assert_eq!(m.get("chrome.exe"), Some(&4));
+    assert_eq!(m.get("qqmusic.exe"), Some(&4));
 }
 
 #[test]
@@ -542,32 +677,16 @@ fn clear_all_resets_ledger_rows_and_database() {
     let dir = tempfile::tempdir().unwrap();
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
-    let s0 = sample(
-        0,
-        T0_WALL_MS,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s0).unwrap();
-    let s1 = sample(
-        2000,
-        T0_WALL_MS + 2000,
-        OFFSET,
-        fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s1).unwrap();
+    let running = ["chrome.exe", "QQMusic.exe"];
+    t.observe(&sample(0, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
+    t.observe(&sample(2000, fg_proc(100, "chrome.exe"), &running))
+        .unwrap();
     t.pause(MonoTime(2000)).unwrap();
     let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
     assert!(!daily_map(t.store(), &day).is_empty());
 
     t.clear_all(MonoTime(3000), now_unix_sec()).unwrap();
-    // 清空后数据库重建、今日账本归零、待写缓冲清空
     assert!(daily_map(t.store(), &day).is_empty());
     assert_eq!(t.today_total_s(), 0);
     assert_eq!(t.pending_segments(), 0);
@@ -575,28 +694,12 @@ fn clear_all_resets_ledger_rows_and_database() {
     assert_eq!(l.today_total_s, 0);
     assert!(l.processes.iter().all(|r| r.today_duration_s == 0));
 
-    // 清空后继续记录新片段可正常工作（若之前暂停则保持暂停，需要恢复）
+    // 清空后恢复记录正常工作
     t.resume();
-    let s2 = sample(
-        4000,
-        T0_WALL_MS + 4000,
-        OFFSET,
-        fg_proc(200, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s2).unwrap();
-    let s3 = sample(
-        6000,
-        T0_WALL_MS + 6000,
-        OFFSET,
-        fg_proc(200, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s3).unwrap();
+    t.observe(&sample(4000, fg_proc(200, "Code.exe"), &["Code.exe"]))
+        .unwrap();
+    t.observe(&sample(6000, fg_proc(200, "Code.exe"), &["Code.exe"]))
+        .unwrap();
     t.shutdown(MonoTime(6000)).unwrap();
     assert_eq!(daily_map(t.store(), &day).get("code.exe"), Some(&2));
 }
@@ -606,26 +709,15 @@ fn export_csv_after_flush_contains_segments() {
     let dir = tempfile::tempdir().unwrap();
     let live = LiveHandle::new();
     let mut t = new_tracker(dir.path(), live, T0_WALL_MS / 1000);
-    let s0 = sample(
+    t.observe(&sample(
         0,
-        T0_WALL_MS,
-        OFFSET,
         fg_proc(100, "chrome.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s0).unwrap();
-    let s1 = sample(
-        3000,
-        T0_WALL_MS + 3000,
-        OFFSET,
-        fg_proc(200, "Code.exe"),
-        0,
-        false,
-        false,
-    );
-    t.observe(&s1).unwrap();
+        &["chrome.exe", "QQMusic.exe"],
+    ))
+    .unwrap();
+    // 3000 时 QQMusic 退出，chrome 继续
+    t.observe(&sample(3000, fg_proc(100, "chrome.exe"), &["chrome.exe"]))
+        .unwrap();
     let out = dir.path().join("exports");
     let res = t.export_csv(&out).unwrap();
     assert!(res.summary_rows >= 1);
@@ -633,9 +725,12 @@ fn export_csv_after_flush_contains_segments() {
     assert!(out.join("summary.csv").exists());
     assert!(out.join("sessions.csv").exists());
     let content = std::fs::read_to_string(out.join("sessions.csv")).unwrap();
-    assert!(content.contains("chrome.exe"));
-    // 导出 flush 后数据已落库
+    // 导出时 QQMusic 已退出（片段已关闭并随 flush 落库）；chrome 仍在运行，片段尚未关闭
+    assert!(content.contains("QQMusic.exe"));
+    assert!(!content.contains("chrome.exe"));
+    // 导出 flush 后数据已落库（QQMusic 3s 已关闭，chrome 仍打开）
     let day = local_day_string(T0_WALL_MS / 1000, OFFSET);
-    assert_eq!(daily_map(t.store(), &day).get("chrome.exe"), Some(&3));
+    assert_eq!(daily_map(t.store(), &day).get("qqmusic.exe"), Some(&3));
     t.shutdown(MonoTime(3000)).unwrap();
+    assert_eq!(daily_map(t.store(), &day).get("chrome.exe"), Some(&3));
 }

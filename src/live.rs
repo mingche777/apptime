@@ -12,7 +12,10 @@ use crate::config::Config;
 use crate::domain::model::{process_key, ProcessGroupKind, ProcessLiveRow, SessionState};
 use crate::export::ExportResult;
 
-/// 当前正在计时的前台进程信息。
+/// 界面提示文案：新计时口径（运行即计入，可与其他程序重叠）。
+pub const TIMING_NOTE: &str = "运行即计入，可与其他程序重叠";
+
+/// 当前前台且参与计时的进程信息（仅用于界面展示，不影响时长归属）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentProcessInfo {
     pub name: String,
@@ -20,9 +23,9 @@ pub struct CurrentProcessInfo {
     pub display_name: String,
     pub group_kind: ProcessGroupKind,
     pub group_label: Option<String>,
-    /// 本片段开始时的 UTC 毫秒（仅展示）。
+    /// 该进程当前打开片段开始时的 UTC 毫秒（仅展示）。
     pub started_wall_utc_ms: i64,
-    /// 本片段已持续秒数（向下取整，随每秒刷新增长）。
+    /// 该进程当前打开片段已持续秒数（向下取整，随每秒刷新增长）。
     pub elapsed_s: u32,
     pub today_duration_s: u32,
 }
@@ -33,14 +36,15 @@ pub struct LiveState {
     /// 单调递增版本号；每次采集 tick / 命令处理后 +1。
     pub version: u64,
     pub state: SessionState,
-    /// 系统当前有媒体在播放（已确认；含后台音乐，此时不计空闲）。
+    /// 系统当前有媒体在播放（已确认；仅用于界面状态展示，不影响计时归属）。
     pub media_playing: bool,
+    /// 当前前台且参与计时的进程（系统进程/排除项不显示）。
     pub current: Option<CurrentProcessInfo>,
     /// 今日本地日历日 `YYYY-MM-DD`。
     pub today_day: String,
-    /// 今日有效使用总秒数（含当前活动片段实时值）。
+    /// 今日各进程运行时长合计（含所有打开片段的实时值；同一时段可重叠，可能大于实际经过时间）。
     pub today_total_s: u32,
-    /// 当前运行进程列表（同名 PID 归并；时长列含当前实时片段）。
+    /// 当前运行进程列表（同名 PID 归并；系统进程与排除项已过滤；时长列含并行打开片段的实时值）。
     pub processes: Vec<ProcessLiveRow>,
     /// 最近一次进程指标刷新时的 UTC 毫秒。
     pub metrics_updated_wall_ms: i64,
@@ -123,7 +127,7 @@ pub enum Command {
     },
     /// 清空全部数据并重建数据库（先 flush/清空缓冲，再重建）。
     ClearAll { reply: Sender<Result<(), String>> },
-    /// 配置热更新：采集线程按新配置更新排除列表/计时参数/媒体豁免/flush 间隔。
+    /// 配置热更新：采集线程按新配置更新排除列表/计时参数/媒体状态检测/flush 间隔。
     ReloadConfig(Config),
 }
 
@@ -172,20 +176,22 @@ pub fn format_cpu_pct(pct: f32) -> String {
 }
 
 /// UI 状态文案（对应方案 5.4 / 桌面小组件显示状态）。
+///
+/// 自 1.3.0 起空闲仍照常计时，媒体播放仅用于状态展示，不再影响时长归属。
 pub fn state_label(state: SessionState, media_playing: bool) -> &'static str {
     match state {
         SessionState::Active => {
             if media_playing {
-                "媒体播放中（含后台音乐）"
+                "媒体播放中（仍在计时）"
             } else {
                 "计时中"
             }
         }
         SessionState::Idle => {
             if media_playing {
-                "媒体播放中（含后台音乐）"
+                "空闲中 · 媒体播放中（仍在计时）"
             } else {
-                "空闲中（已暂停计时）"
+                "空闲中（仍在计时）"
             }
         }
         SessionState::Locked => "已锁屏（暂停计时）",
@@ -279,12 +285,13 @@ pub fn row_matches_query(row: &ProcessLiveRow, query_lower: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// 过滤出应当显示的进程行索引（按配置隐藏后台/Windows 分组 + 搜索过滤）。
+/// 过滤出应当显示的进程行索引（按配置隐藏后台分组 + 搜索过滤）。
+///
+/// "Windows 进程"分组自 1.3.0 起固定排除（不计时也不显示）。
 pub fn visible_row_indices(
     rows: &[ProcessLiveRow],
     query: &str,
     show_background: bool,
-    show_windows: bool,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     rows.iter()
@@ -292,7 +299,7 @@ pub fn visible_row_indices(
         .filter(|(_, r)| match r.group_kind {
             ProcessGroupKind::App => true,
             ProcessGroupKind::Background => show_background,
-            ProcessGroupKind::Windows => show_windows,
+            ProcessGroupKind::Windows => false,
         })
         .filter(|(_, r)| row_matches_query(r, &q))
         .map(|(i, _)| i)
@@ -389,11 +396,12 @@ mod tests {
         assert_eq!(state_label(SessionState::Active, false), "计时中");
         assert_eq!(
             state_label(SessionState::Active, true),
-            "媒体播放中（含后台音乐）"
+            "媒体播放中（仍在计时）"
         );
+        assert_eq!(state_label(SessionState::Idle, false), "空闲中（仍在计时）");
         assert_eq!(
-            state_label(SessionState::Idle, false),
-            "空闲中（已暂停计时）"
+            state_label(SessionState::Idle, true),
+            "空闲中 · 媒体播放中（仍在计时）"
         );
         assert_eq!(state_label(SessionState::Paused, true), "已暂停");
         assert_eq!(
@@ -438,49 +446,40 @@ mod tests {
                 400,
             ),
         ];
-        // 默认显示全部
-        let idx = visible_row_indices(&rows, "", true, true);
-        assert_eq!(idx.len(), 4);
-        // 隐藏后台/Windows
-        let idx = visible_row_indices(&rows, "", false, false);
+        // 显示后台；Windows 进程固定隐藏（svchost 不出现）
+        let idx = visible_row_indices(&rows, "", true);
+        assert_eq!(idx, vec![0, 1, 3]);
+        // 隐藏后台
+        let idx = visible_row_indices(&rows, "", false);
         assert_eq!(idx, vec![0, 1]);
         // 搜索（显示名/进程名/分组标签）
-        let idx = visible_row_indices(&rows, "chrome", true, true);
+        let idx = visible_row_indices(&rows, "chrome", true);
         assert_eq!(idx, vec![0]);
-        let idx = visible_row_indices(&rows, "code", true, true);
+        let idx = visible_row_indices(&rows, "code", true);
         assert_eq!(idx, vec![1]);
-        let idx = visible_row_indices(&rows, "  ", true, true);
-        assert_eq!(idx.len(), 4);
+        let idx = visible_row_indices(&rows, "  ", true);
+        assert_eq!(idx.len(), 3);
+        // 搜索系统进程也不会出现在列表中
+        let idx = visible_row_indices(&rows, "svchost", true);
+        assert!(idx.is_empty());
 
-        let mut idx = visible_row_indices(&rows, "", true, true);
+        let mut idx = visible_row_indices(&rows, "", true);
         sort_row_indices(&rows, &mut idx, ProcessSortKey::Duration, true);
-        // 时长降序：Code(300), chrome(120), steam(42), svchost(0)
+        // 时长降序：Code(300), chrome(120), steam(42)
         let names: Vec<&str> = idx.iter().map(|&i| rows[i].process_name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["Code.exe", "chrome.exe", "steam.exe", "svchost.exe"]
-        );
+        assert_eq!(names, vec!["Code.exe", "chrome.exe", "steam.exe"]);
 
         sort_row_indices(&rows, &mut idx, ProcessSortKey::Cpu, true);
         let names: Vec<&str> = idx.iter().map(|&i| rows[i].process_name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["chrome.exe", "steam.exe", "Code.exe", "svchost.exe"]
-        );
+        assert_eq!(names, vec!["chrome.exe", "steam.exe", "Code.exe"]);
 
         sort_row_indices(&rows, &mut idx, ProcessSortKey::Memory, false);
         let names: Vec<&str> = idx.iter().map(|&i| rows[i].process_name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["svchost.exe", "Code.exe", "chrome.exe", "steam.exe"]
-        );
+        assert_eq!(names, vec!["Code.exe", "chrome.exe", "steam.exe"]);
 
         sort_row_indices(&rows, &mut idx, ProcessSortKey::Name, false);
         let names: Vec<&str> = idx.iter().map(|&i| rows[i].process_name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["chrome.exe", "Code.exe", "steam.exe", "svchost.exe"]
-        );
+        assert_eq!(names, vec!["chrome.exe", "Code.exe", "steam.exe"]);
     }
 
     #[test]

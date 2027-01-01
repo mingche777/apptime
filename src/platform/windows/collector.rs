@@ -1,11 +1,15 @@
 //! Windows 采集器实现：每 Δ 产出一帧 `Sample`。
 //!
 //! - 前台窗口 → PID → 映像名（UWP 映射到真实进程）；本工具自身 PID 与排除列表标记为 `Excluded`；
+//!   前台仅用于界面展示"当前前台进程"与高亮，不再决定计时归属；
 //! - 前台切换去抖动（连续 2 个有效采样一致才切换；NULL 视为噪声）；
-//! - 空闲：`GetLastInputInfo`；锁屏：输入桌面是否为 Winlogon/Disconnect；
-//! - 媒体检测按需：仅在空闲阈值 75% 以上或 Idle 期间触发，且上一结果为"无播放"时每 5 秒才查询一次；
-//! - 休眠/待机事件在后续里程碑接入事件钩子；M1 由状态机的异常间隔处理覆盖睡眠唤醒。
+//! - 空闲：`GetLastInputInfo`（仅用于界面 Idle 状态显示，空闲仍计入时长）；
+//! - 锁屏：输入桌面是否为 Winlogon/Disconnect；锁屏/休眠不计时；
+//! - 媒体检测按需（用于界面状态展示，不影响计时归属）：仅在空闲阈值 75% 以上触发，
+//!   且上一结果为"无播放"时每 5 秒才查询一次；
+//! - 当前运行进程名列表由采集线程填入 `Sample.running_processes`（来自全量进程快照）。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::domain::model::{Foreground, MonoTime, Sample};
@@ -22,7 +26,9 @@ pub struct WindowsCollector {
     resolver: ProcessResolver,
     media_whitelist: Vec<String>,
     idle_threshold_ms: i64,
-    media_exempt_idle: bool,
+    media_status_detection: bool,
+    /// 验证/调试用：文件存在时强制按锁屏处理（不影响正常使用；不传则只读系统锁屏状态）。
+    lock_override_file: Option<PathBuf>,
     debouncer: ForegroundDebouncer,
     media: Option<MediaDetector>,
     started: Instant,
@@ -31,14 +37,14 @@ pub struct WindowsCollector {
 }
 
 impl WindowsCollector {
-    /// 创建采集器。`idle_threshold_ms == 0` 表示不检测空闲，此时不初始化媒体检测。
+    /// 创建采集器。`idle_threshold_ms == 0` 表示不判定空闲状态，此时不初始化媒体检测。
     pub fn new(
         resolver: ProcessResolver,
         media_whitelist: Vec<String>,
         idle_threshold_ms: i64,
-        media_exempt_idle: bool,
+        media_status_detection: bool,
     ) -> Self {
-        let media_enabled = media_exempt_idle && idle_threshold_ms > 0;
+        let media_enabled = media_status_detection && idle_threshold_ms > 0;
         let media = if media_enabled {
             Some(MediaDetector::new(
                 resolver.excluded_names(),
@@ -51,7 +57,8 @@ impl WindowsCollector {
             resolver,
             media_whitelist,
             idle_threshold_ms,
-            media_exempt_idle,
+            media_status_detection,
+            lock_override_file: None,
             debouncer: ForegroundDebouncer::new(),
             media,
             started: Instant::now(),
@@ -64,21 +71,30 @@ impl WindowsCollector {
         &self.resolver
     }
 
-    /// 热更新采集配置：排除进程、空闲阈值、媒体豁免。
+    /// 验证/调试用：设置锁屏信号覆盖文件（文件存在时视为锁屏）。
+    pub fn set_lock_override_file(&mut self, path: Option<PathBuf>) {
+        self.lock_override_file = path;
+    }
+
+    pub fn lock_override_file(&self) -> Option<&PathBuf> {
+        self.lock_override_file.as_ref()
+    }
+
+    /// 热更新采集配置：排除进程、空闲显示阈值、媒体状态检测开关。
     ///
     /// 排除列表变化立即影响下一次采样的前台归属与媒体会话过滤；
-    /// 媒体豁免关闭时释放检测器，开启时按需重建。
+    /// 媒体状态检测关闭时释放检测器，开启时按需重建。
     pub fn apply_config(
         &mut self,
         exclude_processes: &[String],
         idle_threshold_ms: i64,
-        media_exempt_idle: bool,
+        media_status_detection: bool,
     ) {
         self.resolver
             .set_excluded(exclude_processes.iter().cloned());
         self.idle_threshold_ms = idle_threshold_ms;
-        self.media_exempt_idle = media_exempt_idle;
-        let media_enabled = media_exempt_idle && idle_threshold_ms > 0;
+        self.media_status_detection = media_status_detection;
+        let media_enabled = media_status_detection && idle_threshold_ms > 0;
         if !media_enabled {
             self.media = None;
         } else {
@@ -94,14 +110,14 @@ impl WindowsCollector {
         self.last_media_query = None;
     }
 
-    /// 当前生效的空闲阈值（毫秒），便于热更新后核对。
+    /// 当前生效的空闲状态显示阈值（毫秒），便于热更新后核对。
     pub fn idle_threshold_ms(&self) -> i64 {
         self.idle_threshold_ms
     }
 
-    /// 当前生效的媒体豁免开关。
-    pub fn media_exempt_idle(&self) -> bool {
-        self.media_exempt_idle
+    /// 当前生效的媒体状态检测开关（仅界面展示）。
+    pub fn media_status_detection(&self) -> bool {
+        self.media_status_detection
     }
 
     /// 采集器单调时钟当前值（与采样 `Sample.at` 同一时间基准），用于暂停/退出时结束片段。
@@ -127,7 +143,8 @@ impl Collector for WindowsCollector {
             .unwrap_or(0);
         let local_offset_sec = process::local_offset_seconds();
         let idle_ms = process::idle_milliseconds();
-        let locked = process::is_workstation_locked();
+        let forced_locked = self.lock_override_file.as_ref().is_some_and(|p| p.exists());
+        let locked = forced_locked || process::is_workstation_locked();
 
         // 1) 原始前台 → 排除判定 → 去抖动
         let raw_target = process::foreground_target();
@@ -149,7 +166,7 @@ impl Collector for WindowsCollector {
         };
         let stable_fg = self.debouncer.observe(raw_fg);
 
-        // 2) 媒体检测（按需；不满足条件时零调用）
+        // 2) 媒体状态检测（按需低频；仅用于界面展示，不影响计时）
         let mut media_playing_raw = false;
         if let Some(media) = self.media.as_mut() {
             let near_idle = !locked
@@ -186,6 +203,7 @@ impl Collector for WindowsCollector {
             wall_utc_ms,
             local_offset_sec,
             foreground: stable_fg,
+            running_processes: Vec::new(),
             idle_ms,
             locked,
             suspended: false,

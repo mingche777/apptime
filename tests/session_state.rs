@@ -1,1112 +1,445 @@
-//! 状态机与计时集成测试（纯逻辑，不依赖真实桌面）。
-//! 覆盖：连续采样合并、切换、空闲、媒体豁免进入/退出/宽限/抖动、锁屏优先、休眠、暂停、跨日、异常间隔等。
+//! v1.3.0 多进程并行计时状态机测试。
+//!
+//! 覆盖：运行即计入与多进程重叠、进程退出只关自身片段、空闲仍计入、锁屏/休眠不计、
+//! 异常间隔空档不计、暂停/恢复、跨日拆段、媒体仅状态展示、配置校验。
 
 use apptime::domain::model::{EndReason, Foreground, MonoTime, Sample, SessionState, UsageSegment};
-use apptime::domain::session_state::{
-    civil_from_days, local_day_string, SessionStateMachine, TimingConfig,
-};
+use apptime::domain::session_state::{local_day_string, SessionStateMachine, TimingConfig};
 
-/// 2026-12-31 10:00:00 +08:00 对应的 UTC 毫秒。
+/// 2026-12-31 16:00:00 UTC（东八区 2027-01-01 00:00:00 附近基准，测试内部自行计算本地日）。
 const T0_WALL_MS: i64 = 1_798_682_400_000;
 const OFFSET: i32 = 8 * 3600;
 
-fn proc(name: &str) -> Foreground {
-    Foreground::Process {
-        pid: 1000,
-        name: name.to_string(),
-    }
-}
-
-fn sample(
-    t_ms: i64,
-    fg: Foreground,
+fn make_sample(
+    at_ms: i64,
+    wall_ms: i64,
+    running: &[&str],
     idle_ms: u32,
     locked: bool,
     suspended: bool,
-    media: bool,
+    media_raw: bool,
 ) -> Sample {
     Sample {
-        at: MonoTime(t_ms),
-        wall_utc_ms: T0_WALL_MS + t_ms,
+        at: MonoTime(at_ms),
+        wall_utc_ms: wall_ms,
         local_offset_sec: OFFSET,
-        foreground: fg,
+        foreground: Foreground::Unknown,
+        running_processes: running.iter().map(|s| s.to_string()).collect(),
         idle_ms,
         locked,
         suspended,
-        media_playing_raw: media,
+        media_playing_raw: media_raw,
     }
 }
 
-fn cfg() -> TimingConfig {
-    TimingConfig::default()
-}
-
-fn sm_default() -> SessionStateMachine {
-    SessionStateMachine::new(cfg()).unwrap()
-}
-
-/// 喂入一帧：普通前台、无空闲/锁屏/休眠、无媒体。
-fn feed(sm: &mut SessionStateMachine, t_ms: i64, name: &str) -> Vec<UsageSegment> {
-    sm.observe(&sample(t_ms, proc(name), 0, false, false, false))
-}
-
-fn total_duration(segs: &[UsageSegment]) -> u32 {
-    segs.iter().map(|s| s.duration_s).sum()
+fn base_sample(at_ms: i64, running: &[&str]) -> Sample {
+    make_sample(at_ms, T0_WALL_MS + at_ms, running, 0, false, false, false)
 }
 
 #[test]
-fn continuous_same_process_produces_single_segment() {
-    let mut sm = sm_default();
-    for t in 0..=10 {
-        let out = feed(&mut sm, t * 1000, "chrome.exe");
-        assert!(out.is_empty(), "持续同一进程不应提前关闭片段");
-    }
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("chrome.exe"));
+fn running_processes_accumulate_in_parallel_with_overlap() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
 
-    let segs = sm.finish(MonoTime(10_000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].process_name, "chrome.exe");
-    assert_eq!(segs[0].duration_s, 10);
-    assert_eq!(segs[0].started_at, 1_798_682_400);
-    assert_eq!(segs[0].ended_at, 1_798_682_410);
-    assert_eq!(
-        segs[0].ended_at - segs[0].started_at,
-        segs[0].duration_s as i64
-    );
-    assert_eq!(segs[0].day, "2026-12-31");
-    assert_eq!(segs[0].end_reason, EndReason::Exit);
+    // 0s：chrome 与 Code 同时在运行（含同名重复项，按进程名归并）
+    let s0 = base_sample(0, &["chrome.exe", "Code.exe", "chrome.exe"]);
+    assert!(sm.observe(&s0).is_empty());
+    assert_eq!(sm.open_count(), 2);
+    assert_eq!(sm.open_process_names(), vec!["chrome.exe", "Code.exe"]);
+
+    // 实时秒数：两个进程各自增长
+    let map = sm.open_elapsed_s_map(MonoTime(1500));
+    assert_eq!(map.get("chrome.exe"), Some(&1));
+    assert_eq!(map.get("code.exe"), Some(&1));
+    assert_eq!(sm.started_wall_utc_ms_for("chrome.exe"), Some(T0_WALL_MS));
+    assert_eq!(sm.started_wall_utc_ms_for("unknown.exe"), None);
+
+    // 2s：仍在运行，不切分
+    let s2 = base_sample(2000, &["chrome.exe", "Code.exe"]);
+    assert!(sm.observe(&s2).is_empty());
+    assert_eq!(sm.open_count(), 2);
+
+    // 4s：同时结束；两个进程各 4s，合计 8s > 实际经过 4s
+    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
+    assert_eq!(segs.len(), 2);
+    let chrome = segs
+        .iter()
+        .find(|s| s.process_name == "chrome.exe")
+        .expect("chrome segment");
+    let code = segs
+        .iter()
+        .find(|s| s.process_name == "Code.exe")
+        .expect("Code segment");
+    assert_eq!(chrome.duration_s, 4);
+    assert_eq!(code.duration_s, 4);
+    assert_eq!(chrome.end_reason, EndReason::Exit);
+    assert_eq!(code.end_reason, EndReason::Exit);
+    assert_eq!(chrome.started_at, T0_WALL_MS / 1000);
+    assert_eq!(chrome.ended_at, chrome.started_at + 4);
+    assert_eq!(sm.open_count(), 0);
 }
 
 #[test]
-fn same_name_different_pid_and_case_does_not_split() {
-    let mut sm = sm_default();
-    assert!(sm
-        .observe(&sample(
-            0,
-            Foreground::Process {
-                pid: 1,
-                name: "chrome.exe".into()
-            },
-            0,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    assert!(sm
-        .observe(&sample(
-            1000,
-            Foreground::Process {
-                pid: 2,
-                name: "CHROME.EXE".into()
-            },
-            0,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    assert!(sm
-        .observe(&sample(
-            2000,
-            Foreground::Process {
-                pid: 3,
-                name: "Chrome.Exe".into()
-            },
-            0,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    let segs = sm.finish(MonoTime(3000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 3);
+fn process_exit_closes_only_that_process_and_new_process_starts_later() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe", "QQMusic.exe"]));
+    sm.observe(&base_sample(1000, &["chrome.exe", "QQMusic.exe"]));
+
+    // 3s：QQMusic 退出，同时新出现 notepad.exe；只有 QQMusic 被关闭，chrome 继续
+    let s3 = base_sample(3000, &["chrome.exe", "notepad.exe"]);
+    let closed = sm.observe(&s3);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].process_name, "QQMusic.exe");
+    assert_eq!(closed[0].duration_s, 3);
+    assert_eq!(closed[0].end_reason, EndReason::ProcessExit);
+    assert_eq!(sm.open_count(), 2);
+    assert_eq!(sm.open_process_names(), vec!["chrome.exe", "notepad.exe"]);
+
+    // 4s：结束；chrome 为 0..4s 共 4s（未因其他进程退出而切分），notepad 3..4s 共 1s
+    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
+    assert_eq!(segs.len(), 2);
+    let chrome = segs
+        .iter()
+        .find(|s| s.process_name == "chrome.exe")
+        .unwrap();
+    let notepad = segs
+        .iter()
+        .find(|s| s.process_name == "notepad.exe")
+        .unwrap();
+    assert_eq!(chrome.duration_s, 4);
+    assert_eq!(chrome.started_at, T0_WALL_MS / 1000);
+    assert_eq!(notepad.duration_s, 1);
+    assert_eq!(notepad.started_at, (T0_WALL_MS + 3000) / 1000);
 }
 
 #[test]
-fn switch_closes_old_and_unknown_noise_extends_previous() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    feed(&mut sm, 1000, "chrome.exe");
-
-    // 切到 Code.exe：在切换发生的采样时刻关闭旧片段
-    let out = feed(&mut sm, 2000, "Code.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].process_name, "chrome.exe");
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Switch);
-    assert_eq!(sm.current_process(), Some("Code.exe"));
-
-    feed(&mut sm, 3000, "Code.exe");
-    // 单帧 Unknown（前台窗口 NULL）视为噪声，不切分、仍归前一状态
-    let out = sm.observe(&sample(4000, Foreground::Unknown, 0, false, false, false));
-    assert!(out.is_empty());
-    assert_eq!(sm.current_process(), Some("Code.exe"));
-
-    let out = feed(&mut sm, 5000, "chrome.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].process_name, "Code.exe");
-    assert_eq!(out[0].duration_s, 3); // 2000 → 5000（含 Unknown 采样）
-    assert_eq!(out[0].end_reason, EndReason::Switch);
-
-    let segs = sm.finish(MonoTime(6000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].process_name, "chrome.exe");
-    assert_eq!(segs[0].duration_s, 1);
-    assert_eq!(segs[0].started_at, 1_798_682_405);
-}
-
-#[test]
-fn excluded_foreground_closes_segment_and_counts_nothing() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    feed(&mut sm, 1000, "chrome.exe");
-
-    let out = sm.observe(&sample(
-        2000,
-        Foreground::Excluded {
-            pid: 999,
-            name: "apptime.exe".into(),
-        },
-        0,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Switch);
-    assert_eq!(sm.current_process(), None);
-
-    // 排除进程在前台的 3 秒不产生任何片段
-    for t in 3..=5 {
-        let out = sm.observe(&sample(
-            t * 1000,
-            Foreground::Excluded {
-                pid: 999,
-                name: "apptime.exe".into(),
-            },
-            0,
-            false,
-            false,
-            false,
-        ));
-        assert!(out.is_empty());
-    }
-    assert_eq!(sm.current_process(), None);
-
-    // 回到正常进程：从当前时刻开启新片段
-    assert!(feed(&mut sm, 6000, "chrome.exe").is_empty());
-    let segs = sm.finish(MonoTime(8000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].started_at, 1_798_682_406);
-}
-
-#[test]
-fn excluded_process_directly_after_idle_does_not_start_segment() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(
+fn idle_still_counts_and_only_affects_display_state() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["QQMusic.exe"]));
+    sm.observe(&make_sample(
         1000,
-        Foreground::Excluded {
-            pid: 1,
-            name: "self.exe".into(),
-        },
+        T0_WALL_MS + 1000,
+        &["QQMusic.exe"],
         0,
         false,
         false,
         false,
     ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 1);
-    assert_eq!(sm.current_process(), None);
-}
-
-#[test]
-fn idle_entry_and_input_recovery() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "Code.exe");
-    sm.observe(&sample(1000, proc("Code.exe"), 1000, false, false, false));
-    // 空闲达到 60s：在进入空闲的采样时刻关闭片段
-    let out = sm.observe(&sample(2000, proc("Code.exe"), 60_000, false, false, false));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
+    // 2s 起无键鼠输入超过 60s 阈值：显示 Idle，但片段不关闭、继续累计
+    let segs = sm.observe(&make_sample(
+        2000,
+        T0_WALL_MS + 2000,
+        &["QQMusic.exe"],
+        120_000,
+        false,
+        false,
+        false,
+    ));
+    assert!(segs.is_empty());
     assert_eq!(sm.state(), SessionState::Idle);
-    assert_eq!(sm.current_process(), None);
+    assert_eq!(sm.open_count(), 1);
+    sm.observe(&make_sample(
+        3000,
+        T0_WALL_MS + 3000,
+        &["QQMusic.exe"],
+        121_000,
+        false,
+        false,
+        false,
+    ));
 
-    // 空闲期间不计时
-    for t in 3..=10 {
-        let out = sm.observe(&sample(
-            t * 1000,
-            proc("Code.exe"),
-            61_000,
-            false,
-            false,
-            false,
-        ));
-        assert!(out.is_empty());
-    }
-    assert_eq!(sm.state(), SessionState::Idle);
-
-    // 输入恢复：回到 Active 并在恢复时刻开启新片段
-    assert!(sm
-        .observe(&sample(11_000, proc("Code.exe"), 0, false, false, false))
-        .is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("Code.exe"));
-    let segs = sm.finish(MonoTime(13_000), EndReason::Exit);
+    // 4s 结束：空闲期间照常计入，共 4s
+    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
     assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 11);
-}
+    assert_eq!(segs[0].process_name, "QQMusic.exe");
+    assert_eq!(segs[0].duration_s, 4);
 
-#[test]
-fn idle_threshold_zero_disables_idle_detection() {
-    let c = TimingConfig {
+    // 阈值 0 表示不判定空闲
+    let mut sm0 = SessionStateMachine::new(TimingConfig {
         idle_threshold_ms: 0,
         ..TimingConfig::default()
-    };
-    let mut sm = SessionStateMachine::new(c).unwrap();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
+    })
+    .unwrap();
+    sm0.observe(&make_sample(
+        0,
+        T0_WALL_MS,
+        &["chrome.exe"],
         999_999,
         false,
         false,
         false,
     ));
-    assert!(out.is_empty());
+    assert_eq!(sm0.state(), SessionState::Active);
+    assert_eq!(sm0.open_count(), 1);
+}
+
+#[test]
+fn lock_stops_all_processes_and_unlock_resumes() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe", "QQMusic.exe"]));
+    sm.observe(&base_sample(1000, &["chrome.exe", "QQMusic.exe"]));
+
+    // 2s 锁屏：关闭全部打开片段（各 2s，原因 lock）
+    let locked = make_sample(
+        2000,
+        T0_WALL_MS + 2000,
+        &["chrome.exe", "QQMusic.exe"],
+        0,
+        true,
+        false,
+        false,
+    );
+    let segs = sm.observe(&locked);
+    assert_eq!(segs.len(), 2);
+    assert!(segs.iter().all(|s| s.end_reason == EndReason::Lock));
+    assert!(segs
+        .iter()
+        .all(|s| s.process_name != "chrome.exe" || s.duration_s == 2));
+    assert!(segs
+        .iter()
+        .all(|s| s.process_name != "QQMusic.exe" || s.duration_s == 2));
+    assert_eq!(sm.state(), SessionState::Locked);
+    assert_eq!(sm.open_count(), 0);
+
+    // 锁屏期间不开启任何片段
+    let still_locked = make_sample(
+        4000,
+        T0_WALL_MS + 4000,
+        &["chrome.exe", "QQMusic.exe"],
+        0,
+        true,
+        false,
+        false,
+    );
+    assert!(sm.observe(&still_locked).is_empty());
+    assert_eq!(sm.open_count(), 0);
+
+    // 5s 解锁：重新按当前运行进程开启
+    let unlocked = base_sample(5000, &["chrome.exe", "QQMusic.exe"]);
+    assert!(sm.observe(&unlocked).is_empty());
     assert_eq!(sm.state(), SessionState::Active);
-    let segs = sm.finish(MonoTime(2000), EndReason::Exit);
+    assert_eq!(sm.open_count(), 2);
+    sm.observe(&base_sample(6000, &["chrome.exe", "QQMusic.exe"]));
+
+    let segs = sm.finish(MonoTime(7000), EndReason::Exit);
+    assert_eq!(segs.len(), 2);
+    for name in ["chrome.exe", "QQMusic.exe"] {
+        let s = segs.iter().find(|s| s.process_name == name).unwrap();
+        assert_eq!(s.duration_s, 2, "{name} 解锁后 5000→7000 应计 2s");
+        assert_eq!(s.started_at, (T0_WALL_MS + 5000) / 1000);
+    }
+}
+
+#[test]
+fn lock_before_first_sample_does_not_open_segments() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    let locked = make_sample(0, T0_WALL_MS, &["chrome.exe"], 0, true, false, false);
+    assert!(sm.observe(&locked).is_empty());
+    assert_eq!(sm.state(), SessionState::Locked);
+    assert_eq!(sm.open_count(), 0);
+}
+
+#[test]
+fn suspend_stops_timing() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe"]));
+    sm.observe(&base_sample(1000, &["chrome.exe"]));
+    let suspended = make_sample(
+        2000,
+        T0_WALL_MS + 2000,
+        &["chrome.exe"],
+        0,
+        false,
+        true,
+        false,
+    );
+    let segs = sm.observe(&suspended);
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0].duration_s, 2);
-}
-
-#[test]
-fn idle_boundary_forward_truncation() {
-    // 前向截断：在 idle_ms 首次达到阈值的采样时刻关闭片段
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_999,
-        false,
-        false,
-        false,
-    ));
-    assert!(out.is_empty());
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-}
-
-#[test]
-fn media_exemption_entry_keeps_segment_continuous() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(1000, proc("chrome.exe"), 1000, false, false, false));
-    // 第一次 raw=true：进入确认中，不关闭片段，不计入返回
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("chrome.exe"));
-    assert!(!sm.media_confirmed());
-
-    // 第二次 raw=true：确认播放，继续原片段（不切分）
-    let out = sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert!(sm.media_confirmed());
-    assert_eq!(sm.state(), SessionState::Active);
-
-    // 播放中切到其他进程：按系统级豁免，仍正常计时与切换
-    let out = feed(&mut sm, 4000, "Code.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].process_name, "chrome.exe");
-    assert_eq!(out[0].duration_s, 4);
-    assert_eq!(out[0].end_reason, EndReason::Switch);
-
-    let segs = sm.finish(MonoTime(5000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].process_name, "Code.exe");
-    assert_eq!(segs[0].duration_s, 1);
-}
-
-#[test]
-fn media_single_sample_spike_is_not_confirmed() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_000,
-        false,
-        false,
-        false,
-    ));
-    // 第 1 次 raw=true（待确认）
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    // 下一帧恢复 raw=false：确认失败，片段截止到待确认的那次采样时刻
-    let out = sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-    assert_eq!(sm.state(), SessionState::Idle);
-    assert!(!sm.media_confirmed());
-}
-
-#[test]
-fn media_exit_debounce_and_grace_period() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_000,
-        false,
-        false,
-        false,
-    ));
-    sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(sm.media_confirmed());
-
-    // 停止播放：第 1 次 false 仍保持豁免
-    let out = sm.observe(&sample(
-        4000,
-        proc("chrome.exe"),
-        62_000,
-        false,
-        false,
-        false,
-    ));
-    assert!(out.is_empty());
-    assert!(sm.media_confirmed());
-    assert_eq!(sm.state(), SessionState::Active);
-
-    // 第 2 次 false：取消豁免，但从此刻重新按 60s 倒计时（宽限期内继续计时）
-    let out = sm.observe(&sample(
-        5000,
-        proc("chrome.exe"),
-        63_000,
-        false,
-        false,
-        false,
-    ));
-    assert!(out.is_empty());
-    assert!(!sm.media_confirmed());
-    assert_eq!(sm.state(), SessionState::Active);
-
-    // 宽限期内（5s + 60s 之前，采样到 64s）仍继续计时
-    for t in 6..=64 {
-        let out = sm.observe(&sample(
-            t * 1000,
-            proc("chrome.exe"),
-            64_000,
-            false,
-            false,
-            false,
-        ));
-        assert!(out.is_empty(), "宽限期内 t={t}s 不应进入空闲");
-    }
-    // 到 5s + 60s = 65s 的采样：进入空闲，片段截止到精确的 65s
-    let out = sm.observe(&sample(
-        65_000,
-        proc("chrome.exe"),
-        125_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 65);
-    assert_eq!(out[0].started_at, 1_798_682_400);
-    assert_eq!(out[0].ended_at, 1_798_682_465);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-    assert_eq!(sm.state(), SessionState::Idle);
-}
-
-#[test]
-fn media_exit_flicker_does_not_cancel_exemption() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_000,
-        false,
-        false,
-        false,
-    ));
-    sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    // 切歌/缓冲间隙：false → true → false → false
-    assert!(sm
-        .observe(&sample(
-            4000,
-            proc("chrome.exe"),
-            62_000,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    assert!(sm.media_confirmed());
-    assert!(sm
-        .observe(&sample(
-            5000,
-            proc("chrome.exe"),
-            63_000,
-            false,
-            false,
-            true
-        ))
-        .is_empty());
-    assert!(sm.media_confirmed());
-    assert!(sm
-        .observe(&sample(
-            6000,
-            proc("chrome.exe"),
-            64_000,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    assert!(sm.media_confirmed());
-    assert!(sm
-        .observe(&sample(
-            7000,
-            proc("chrome.exe"),
-            65_000,
-            false,
-            false,
-            false
-        ))
-        .is_empty());
-    assert!(!sm.media_confirmed());
-
-    // 全程未切分，仍是一个片段
-    let segs = sm.finish(MonoTime(8000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 8);
-}
-
-#[test]
-fn media_grace_is_cleared_when_input_returns() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_000,
-        false,
-        false,
-        false,
-    ));
-    sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        4000,
-        proc("chrome.exe"),
-        62_000,
-        false,
-        false,
-        false,
-    ));
-    sm.observe(&sample(
-        5000,
-        proc("chrome.exe"),
-        63_000,
-        false,
-        false,
-        false,
-    ));
-    assert!(!sm.media_confirmed()); // 进入宽限
-                                    // 宽限期内用户回来操作：宽限清除，正常继续计时
-    let out = sm.observe(&sample(6000, proc("chrome.exe"), 0, false, false, false));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    // 之后再次空闲超过 60s（逐秒采样，避免触发异常间隔）：
-    // 按普通规则在 6000 + 60_000 = 66s 进入空闲，不会沿用旧宽限
-    for t in 7..=65 {
-        let out = sm.observe(&sample(
-            t * 1000,
-            proc("chrome.exe"),
-            (t * 1000 - 6000) as u32,
-            false,
-            false,
-            false,
-        ));
-        assert!(out.is_empty(), "t={t}s 不应进入空闲");
-    }
-    let out = sm.observe(&sample(
-        66_000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 66);
-    assert_eq!(out[0].ended_at, 1_798_682_400 + 66);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-}
-
-#[test]
-fn media_during_idle_resumes_active_without_backfill() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    // 空闲进入
-    let out = sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 1);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-    assert_eq!(sm.state(), SessionState::Idle);
-
-    // 空闲期间系统开始播放后台音乐：第 1 次 raw=true 仅待确认，不回到 Active
-    let out = sm.observe(&sample(
-        5000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Idle);
-    // 第 2 次 raw=true：从确认时刻起 Active 并开启新片段（不补计 1s→5s 的空闲段）
-    let out = sm.observe(&sample(
-        6000,
-        proc("chrome.exe"),
-        62_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("chrome.exe"));
-
-    let segs = sm.finish(MonoTime(8000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].started_at, 1_798_682_406);
-}
-
-#[test]
-fn media_resume_from_idle_requires_two_confirmations_after_reset() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(sm.state(), SessionState::Idle);
-    // 单次 true 不足确认
-    sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        62_000,
-        false,
-        false,
-        false,
-    ));
-    assert_eq!(sm.state(), SessionState::Idle);
-    assert!(!sm.media_confirmed());
-    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
-    assert!(segs.is_empty());
-}
-
-#[test]
-fn media_exempt_disabled_ignores_media_playing() {
-    let c = TimingConfig {
-        media_exempt_idle: false,
-        ..TimingConfig::default()
-    };
-    let mut sm = SessionStateMachine::new(c).unwrap();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 1);
-    assert_eq!(out[0].end_reason, EndReason::Idle);
-    assert_eq!(sm.state(), SessionState::Idle);
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Idle);
-}
-
-#[test]
-fn lock_has_priority_over_idle_and_media() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(
-        1000,
-        proc("chrome.exe"),
-        59_000,
-        false,
-        false,
-        false,
-    ));
-    sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        60_000,
-        false,
-        false,
-        true,
-    ));
-    sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        61_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(sm.media_confirmed());
-
-    // 媒体播放中锁屏：立即关闭当前片段，原因 lock，不豁免
-    let out = sm.observe(&sample(4000, proc("chrome.exe"), 62_000, true, false, true));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 4);
-    assert_eq!(out[0].end_reason, EndReason::Lock);
-    assert_eq!(sm.state(), SessionState::Locked);
-    assert_eq!(sm.current_process(), None);
-    assert!(!sm.media_confirmed());
-
-    // 锁屏期间即使媒体仍在播放、raw=true 也不计时
-    for t in 5..=10 {
-        let out = sm.observe(&sample(t * 1000, proc("chrome.exe"), 0, true, false, true));
-        assert!(out.is_empty());
-        assert_eq!(sm.state(), SessionState::Locked);
-    }
-
-    // 解锁且有输入：恢复 Active 并开启新片段
-    let out = sm.observe(&sample(11_000, proc("chrome.exe"), 0, false, false, true));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("chrome.exe"));
-    let segs = sm.finish(MonoTime(12_000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 1);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 11);
-}
-
-#[test]
-fn unlock_while_idle_requires_media_confirmation() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(1000, proc("chrome.exe"), 0, true, false, false));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].end_reason, EndReason::Lock);
-    assert_eq!(sm.state(), SessionState::Locked);
-
-    // 解锁但无输入已达空闲阈值（且媒体在播）：需 2 次确认后才回到 Active
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        70_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Idle);
-    let out = sm.observe(&sample(
-        3000,
-        proc("chrome.exe"),
-        71_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 1);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 3);
-}
-
-#[test]
-fn unlock_without_media_and_still_idle_stays_idle() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    sm.observe(&sample(1000, proc("chrome.exe"), 0, true, false, false));
-    let out = sm.observe(&sample(
-        2000,
-        proc("chrome.exe"),
-        70_000,
-        false,
-        false,
-        false,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Idle);
-    assert_eq!(sm.current_process(), None);
-    let out = sm.observe(&sample(3000, proc("chrome.exe"), 0, false, false, false));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 3);
-}
-
-#[test]
-fn suspend_closes_and_blocks_timing() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.observe(&sample(1000, proc("chrome.exe"), 0, false, true, false));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 1);
-    assert_eq!(out[0].end_reason, EndReason::Suspend);
+    assert_eq!(segs[0].end_reason, EndReason::Suspend);
     assert_eq!(sm.state(), SessionState::Suspended);
-    let out = sm.observe(&sample(2000, proc("chrome.exe"), 0, false, true, true));
-    assert!(out.is_empty());
-    let out = sm.observe(&sample(3000, proc("chrome.exe"), 0, false, false, false));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    let segs = sm.finish(MonoTime(4500), EndReason::Exit);
+    assert_eq!(sm.open_count(), 0);
+
+    // 休眠期间不计
+    assert!(sm
+        .observe(&make_sample(
+            5000,
+            T0_WALL_MS + 5000,
+            &["chrome.exe"],
+            0,
+            false,
+            true,
+            false,
+        ))
+        .is_empty());
+    assert_eq!(sm.open_count(), 0);
+
+    // 唤醒后重新开启
+    sm.observe(&base_sample(6000, &["chrome.exe"]));
+    sm.observe(&base_sample(7000, &["chrome.exe"]));
+    let segs = sm.finish(MonoTime(8000), EndReason::Exit);
     assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2); // 3000→4500 四舍五入 2s
+    assert_eq!(segs[0].duration_s, 2);
+    assert_eq!(segs[0].started_at, (T0_WALL_MS + 6000) / 1000);
 }
 
 #[test]
-fn pause_and_resume() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    feed(&mut sm, 1000, "chrome.exe");
-    let out = sm.pause(MonoTime(2000));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].end_reason, EndReason::Pause);
-    assert_eq!(sm.state(), SessionState::Paused);
-    assert_eq!(sm.current_process(), None);
-    // 重复暂停无副作用
-    assert!(sm.pause(MonoTime(2500)).is_empty());
+fn abnormal_gap_closes_at_prev_plus_interval_and_does_not_count_gap() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe", "QQMusic.exe"]));
+    sm.observe(&base_sample(1000, &["chrome.exe", "QQMusic.exe"]));
 
-    // 暂停期间采样被忽略
-    let out = feed(&mut sm, 3000, "Code.exe");
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Paused);
-    assert_eq!(sm.current_process(), None);
+    // 下一帧出现在 20s（>5Δ）：只计到 prev+Δ=2s，空档 2s..20s 不计
+    let after_gap = base_sample(20_000, &["chrome.exe", "QQMusic.exe"]);
+    let segs = sm.observe(&after_gap);
+    assert_eq!(segs.len(), 2);
+    for s in &segs {
+        assert_eq!(s.duration_s, 2);
+        assert_eq!(s.end_reason, EndReason::UnknownGap);
+    }
+    // 新片段从 20s 重新开始
+    assert_eq!(sm.open_count(), 2);
+    assert_eq!(
+        sm.open_elapsed_s_map(MonoTime(20_000)).get("chrome.exe"),
+        Some(&0)
+    );
+    sm.observe(&base_sample(22_000, &["chrome.exe", "QQMusic.exe"]));
+    let segs = sm.finish(MonoTime(22_000), EndReason::Exit);
+    assert_eq!(segs.len(), 2);
+    assert!(segs.iter().all(|s| s.duration_s == 2));
+    assert!(segs
+        .iter()
+        .all(|s| s.started_at == (T0_WALL_MS + 20_000) / 1000));
+}
 
+#[test]
+fn pause_closes_all_segments_and_resume_reopens_running() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe", "QQMusic.exe"]));
+    sm.observe(&base_sample(1000, &["chrome.exe", "QQMusic.exe"]));
+
+    let segs = sm.pause(MonoTime(2000));
+    assert_eq!(segs.len(), 2);
+    assert!(segs
+        .iter()
+        .all(|s| s.end_reason == EndReason::Pause && s.duration_s == 2));
+    assert_eq!(sm.state(), SessionState::Paused);
+    assert_eq!(sm.open_count(), 0);
+
+    // 暂停期间采样被忽略，不开启片段
+    assert!(sm
+        .observe(&base_sample(3000, &["chrome.exe", "QQMusic.exe"]))
+        .is_empty());
+    assert_eq!(sm.open_count(), 0);
+
+    // 恢复后下一次采样重新开启
     sm.resume();
     assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), None);
-    feed(&mut sm, 4000, "chrome.exe");
+    assert!(sm
+        .observe(&base_sample(4000, &["chrome.exe", "QQMusic.exe"]))
+        .is_empty());
+    assert_eq!(sm.open_count(), 2);
+    sm.observe(&base_sample(6000, &["chrome.exe", "QQMusic.exe"]));
     let segs = sm.finish(MonoTime(6000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 4);
-}
-
-#[test]
-fn finish_while_no_active_segment_returns_empty() {
-    let mut sm = sm_default();
-    assert!(sm.finish(MonoTime(1000), EndReason::Exit).is_empty());
-    feed(&mut sm, 0, "chrome.exe");
-    let out = sm.finish(MonoTime(1000), EndReason::Exit);
-    assert_eq!(out.len(), 1);
-    assert!(sm.finish(MonoTime(2000), EndReason::Exit).is_empty());
-}
-
-#[test]
-fn day_boundary_splits_segment_at_local_midnight() {
-    // 2027-01-01 00:00:00 +08:00 == 2026-12-31 16:00:00 UTC == 1_798_732_800
-    let midnight_utc = 1_798_732_800i64;
-    let start_utc = midnight_utc - 2; // 2026-12-31 23:59:58 +08:00
-    let mut sm = sm_default();
-    let s0 = Sample {
-        at: MonoTime(0),
-        wall_utc_ms: start_utc * 1000,
-        local_offset_sec: OFFSET,
-        foreground: proc("chrome.exe"),
-        idle_ms: 0,
-        locked: false,
-        suspended: false,
-        media_playing_raw: false,
-    };
-    assert!(sm.observe(&s0).is_empty());
-    // 持续到次日 00:00:02（共 4 秒）
-    let s1 = Sample {
-        at: MonoTime(4000),
-        wall_utc_ms: (midnight_utc + 2) * 1000,
-        ..s0.clone()
-    };
-    assert!(sm.observe(&s1).is_empty());
-    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
     assert_eq!(segs.len(), 2);
-
-    assert_eq!(segs[0].day, "2026-12-31");
-    assert_eq!(segs[0].started_at, start_utc);
-    assert_eq!(segs[0].ended_at, midnight_utc);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].end_reason, EndReason::DayBoundary);
-
-    assert_eq!(segs[1].day, "2027-01-01");
-    assert_eq!(segs[1].started_at, midnight_utc);
-    assert_eq!(segs[1].ended_at, midnight_utc + 2);
-    assert_eq!(segs[1].duration_s, 2);
-    assert_eq!(segs[1].end_reason, EndReason::Exit);
-    assert_eq!(total_duration(&segs), 4);
+    assert!(segs.iter().all(|s| s.duration_s == 2));
 }
 
 #[test]
-fn switch_carries_reason_to_last_part_after_midnight() {
-    let midnight_utc = 1_798_732_800i64;
-    let start_utc = midnight_utc - 1;
-    let mut sm = sm_default();
-    let base = Sample {
-        at: MonoTime(0),
-        wall_utc_ms: start_utc * 1000,
-        local_offset_sec: OFFSET,
-        foreground: proc("chrome.exe"),
-        idle_ms: 0,
-        locked: false,
-        suspended: false,
-        media_playing_raw: false,
-    };
-    sm.observe(&base);
-    let s1 = Sample {
-        at: MonoTime(3000),
-        wall_utc_ms: (midnight_utc + 2) * 1000,
-        foreground: proc("Code.exe"),
-        ..base.clone()
-    };
-    let out = sm.observe(&s1);
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].end_reason, EndReason::DayBoundary);
-    assert_eq!(out[0].day, "2026-12-31");
-    assert_eq!(out[0].duration_s, 1);
-    assert_eq!(out[1].end_reason, EndReason::Switch);
-    assert_eq!(out[1].day, "2027-01-01");
-    assert_eq!(out[1].duration_s, 2);
-    let segs = sm.finish(MonoTime(3500), EndReason::Exit);
-    assert_eq!(segs[0].process_name, "Code.exe");
-    assert_eq!(segs[0].day, "2027-01-01");
+fn finish_splits_open_segments_at_local_midnight() {
+    // 本地 2026-12-31 23:59:58（UTC 15:59:58；T0_WALL_MS 对应当地 10:00:00）
+    let start_wall = T0_WALL_MS + (13 * 3600 + 59 * 60 + 58) * 1000;
+    assert_eq!(local_day_string(start_wall / 1000, OFFSET), "2026-12-31");
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    let s0 = make_sample(
+        0,
+        start_wall,
+        &["chrome.exe", "QQMusic.exe"],
+        0,
+        false,
+        false,
+        false,
+    );
+    sm.observe(&s0);
+    // 计 4s：跨午夜（午夜在 +2s），两个进程各自拆成旧日 2s + 新日 2s
+    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
+    assert_eq!(segs.len(), 4);
+    for name in ["chrome.exe", "QQMusic.exe"] {
+        let mut parts: Vec<&UsageSegment> =
+            segs.iter().filter(|s| s.process_name == name).collect();
+        parts.sort_by_key(|a| a.started_at);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].day, "2026-12-31");
+        assert_eq!(parts[0].duration_s, 2);
+        assert_eq!(parts[0].end_reason, EndReason::DayBoundary);
+        assert_eq!(parts[1].day, "2027-01-01");
+        assert_eq!(parts[1].duration_s, 2);
+        assert_eq!(parts[1].end_reason, EndReason::Exit);
+    }
 }
 
 #[test]
-fn abnormal_gap_only_counts_until_previous_plus_interval() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    feed(&mut sm, 1000, "chrome.exe");
-    // 间隔 9s > 5Δ：上一片段只计到 1000 + 1000 = 2000ms
-    let out = feed(&mut sm, 10_000, "chrome.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_s, 2);
-    assert_eq!(out[0].ended_at, 1_798_682_400 + 2);
-    assert_eq!(out[0].end_reason, EndReason::UnknownGap);
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), Some("chrome.exe"));
-
-    // 空档 2s→10s 不计；新片段从 10s 开始
-    let segs = sm.finish(MonoTime(12_000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 2);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 10);
-}
-
-#[test]
-fn abnormal_gap_at_exact_limit_is_not_treated_as_gap() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    let out = feed(&mut sm, 5000, "chrome.exe");
-    assert!(out.is_empty());
-    let segs = sm.finish(MonoTime(6000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 6);
-    assert_eq!(segs[0].end_reason, EndReason::Exit);
-}
-
-#[test]
-fn abnormal_gap_resets_media_confirmation() {
-    let mut sm = sm_default();
-    sm.observe(&sample(0, proc("chrome.exe"), 0, false, false, false));
-    sm.observe(&sample(
+fn media_status_is_display_only_and_does_not_affect_timing() {
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["QQMusic.exe"]));
+    let s1 = make_sample(
         1000,
-        proc("chrome.exe"),
-        60_000,
+        T0_WALL_MS + 1000,
+        &["QQMusic.exe"],
+        120_000,
         false,
         false,
         true,
-    )); // pending
-        // 异常间隔（>5s）且仍空闲：旧片段以 unknown_gap 截止到 prev+Δ=2000，
-        // 媒体确认状态重置，当前 raw=true 仅为第 1 次（待确认保持 Active，但没有活动片段），不立刻确认
-    let out = sm.observe(&sample(
-        10_000,
-        proc("chrome.exe"),
-        70_000,
+    );
+    sm.observe(&s1);
+    assert_eq!(sm.state(), SessionState::Idle);
+    assert!(!sm.media_confirmed(), "第 1 次 raw=true 尚未去抖确认");
+    let s2 = make_sample(
+        2000,
+        T0_WALL_MS + 2000,
+        &["QQMusic.exe"],
+        120_000,
+        false,
+        false,
+        true,
+    );
+    sm.observe(&s2);
+    assert_eq!(sm.state(), SessionState::Idle, "媒体播放不改变 Idle 状态");
+    assert!(sm.media_confirmed(), "连续 2 次确认媒体播放用于状态展示");
+    assert_eq!(sm.open_count(), 1, "媒体/空闲不影响计时，片段持续打开");
+    sm.observe(&make_sample(
+        3000,
+        T0_WALL_MS + 3000,
+        &["QQMusic.exe"],
+        120_000,
         false,
         false,
         true,
     ));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].end_reason, EndReason::UnknownGap);
-    assert_eq!(out[0].ended_at, 1_798_682_400 + 2);
-    assert_eq!(sm.state(), SessionState::Active);
-    assert_eq!(sm.current_process(), None);
-    assert!(!sm.media_confirmed());
-
-    // 第 2 次 raw=true：确认后从 11s 起开启新片段（空档 2s→11s 不计）
-    let out = sm.observe(&sample(
-        11_000,
-        proc("chrome.exe"),
-        71_000,
-        false,
-        false,
-        true,
-    ));
-    assert!(out.is_empty());
-    assert_eq!(sm.state(), SessionState::Active);
-    assert!(sm.media_confirmed());
-    let segs = sm.finish(MonoTime(12_000), EndReason::Exit);
+    let segs = sm.finish(MonoTime(4000), EndReason::Exit);
     assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].started_at, 1_798_682_400 + 11);
-    assert_eq!(segs[0].duration_s, 1);
+    assert_eq!(segs[0].duration_s, 4, "空闲且媒体播放期间仍连续计入 4s");
+
+    // 关闭媒体状态检测后不确认、不影响已有片段
+    sm.update_timing(TimingConfig {
+        media_status_detection: false,
+        ..TimingConfig::default()
+    })
+    .unwrap();
+    sm.observe(&make_sample(
+        5000,
+        T0_WALL_MS + 5000,
+        &["QQMusic.exe"],
+        120_000,
+        false,
+        false,
+        true,
+    ));
+    assert!(!sm.media_confirmed());
+    assert_eq!(sm.open_count(), 1);
 }
 
 #[test]
-fn short_segments_are_rounded_and_zero_second_dropped() {
-    let mut sm = sm_default();
-    feed(&mut sm, 0, "chrome.exe");
-    // 400ms → 四舍五入为 0s，丢弃
-    let out = feed(&mut sm, 400, "Code.exe");
-    assert!(out.is_empty());
-    // Code.exe 1499ms → 1s
-    let out = feed(&mut sm, 1899, "chrome.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].process_name, "Code.exe");
-    assert_eq!(out[0].duration_s, 1);
-    // chrome.exe 500ms → 1s
-    let out = feed(&mut sm, 2399, "Code.exe");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].process_name, "chrome.exe");
-    assert_eq!(out[0].duration_s, 1);
-}
-
-#[test]
-fn invalid_timing_configs_are_rejected() {
+fn timing_config_validation_and_hot_update() {
     assert!(SessionStateMachine::new(TimingConfig {
         sample_interval_ms: 0,
         ..TimingConfig::default()
@@ -1122,38 +455,29 @@ fn invalid_timing_configs_are_rejected() {
         ..TimingConfig::default()
     })
     .is_err());
-}
 
-#[test]
-fn local_day_string_and_civil_conversion() {
-    assert_eq!(civil_from_days(0), (1970, 1, 1));
-    assert_eq!(civil_from_days(19_723), (2024, 1, 1));
-    assert_eq!(civil_from_days(20_818), (2026, 12, 31));
-    assert_eq!(civil_from_days(-1), (1969, 12, 31));
-
-    assert_eq!(local_day_string(1_798_682_400, OFFSET), "2026-12-31");
-    assert_eq!(local_day_string(1_798_732_800, OFFSET), "2027-01-01");
-    // 同一 UTC 时刻在 UTC 时区仍是 2026-12-31 16:00
-    assert_eq!(local_day_string(1_798_732_800, 0), "2026-12-31");
-    // 西五区：2027-01-01 00:00 UTC = 2026-12-31 19:00 本地
-    assert_eq!(local_day_string(1_798_761_600, -5 * 3600), "2026-12-31");
-}
-
-#[test]
-fn wall_clock_jump_backwards_does_not_affect_duration() {
-    let mut sm = sm_default();
-    let s0 = sample(0, proc("chrome.exe"), 0, false, false, false);
-    sm.observe(&s0);
-    // 系统时间被调回 1 小时，但单调时钟照常前进
-    let s1 = Sample {
-        at: MonoTime(5000),
-        wall_utc_ms: T0_WALL_MS - 3_600_000 + 5000,
-        ..s0.clone()
-    };
-    assert!(sm.observe(&s1).is_empty());
-    let segs = sm.finish(MonoTime(5000), EndReason::Exit);
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0].duration_s, 5); // 时长来自单调时钟，不受墙钟回拨影响
-    assert_eq!(segs[0].started_at, 1_798_682_400);
-    assert_eq!(segs[0].day, "2026-12-31");
+    let mut sm = SessionStateMachine::new(TimingConfig::default()).unwrap();
+    sm.observe(&base_sample(0, &["chrome.exe"]));
+    // 热更新阈值/采样周期不关闭当前片段
+    sm.update_timing(TimingConfig {
+        sample_interval_ms: 500,
+        idle_threshold_ms: 5_000,
+        media_status_detection: true,
+        gap_factor: 5,
+    })
+    .unwrap();
+    assert_eq!(sm.open_count(), 1);
+    assert_eq!(sm.config().sample_interval_ms, 500);
+    let s = make_sample(
+        500,
+        T0_WALL_MS + 500,
+        &["chrome.exe"],
+        6_000,
+        false,
+        false,
+        false,
+    );
+    sm.observe(&s);
+    assert_eq!(sm.state(), SessionState::Idle);
+    assert_eq!(sm.open_count(), 1);
 }

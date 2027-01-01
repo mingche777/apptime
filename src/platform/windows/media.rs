@@ -61,7 +61,7 @@ impl MediaDetector {
         }
     }
 
-    /// 热更新排除进程列表（排除进程的媒体会话不参与空闲豁免）。
+    /// 热更新排除进程列表（排除进程的媒体会话不参与媒体状态检测）。
     pub fn set_excluded<I, S>(&mut self, excluded: I)
     where
         I: IntoIterator<Item = S>,

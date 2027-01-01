@@ -311,6 +311,7 @@ fn parse_end_reason(s: &str) -> Result<EndReason, String> {
         "exit" => Ok(EndReason::Exit),
         "day_boundary" => Ok(EndReason::DayBoundary),
         "unknown_gap" => Ok(EndReason::UnknownGap),
+        "process_exit" => Ok(EndReason::ProcessExit),
         other => Err(format!("invalid end_reason '{other}'")),
     }
 }

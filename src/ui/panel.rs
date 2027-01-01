@@ -2,8 +2,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 //!
 //! 今日页：
-//! - 列：进程名（显示名+进程名/分组标签）｜今日使用时长｜CPU｜内存；
-//! - 任务管理器三类分组（应用 / 后台进程 / Windows 进程），可点击分组标题折叠/展开；
+//! - 列：进程名（显示名+进程名/分组标签）｜今日运行时长｜CPU｜内存；
+//! - 任务管理器分组（应用 / 后台进程；Windows 系统进程固定排除，不计时也不显示），可折叠/展开；
 //! - 顶部搜索框按进程名/显示名/分组过滤；点击列头切换排序（时长/CPU/内存/名称）；
 //! - 当前前台进程行高亮且时长逐秒增长；展开行显示同名 PID 明细；
 //! - 双击行 / 右键"在任务管理器中查看"跳转任务管理器定位（基线 + UIA 可选增强）；
@@ -57,9 +57,8 @@ pub enum SettingsAction {
     ToggleWidget,
     ToggleWidgetTopmost,
     ToggleShowBackground,
-    ToggleShowWindows,
     ToggleAutoCleanup,
-    ToggleMediaExempt,
+    ToggleMediaStatus,
     SampleMinus,
     SamplePlus,
     IdleMinus,
@@ -1030,21 +1029,15 @@ fn handle_settings_action(ptr: *mut App, action: SettingsAction) {
             super::save_config(app);
             super::invalidate_windows(app);
         }
-        SettingsAction::ToggleShowWindows => {
-            let app = unsafe { &mut *ptr };
-            app.cfg.metrics.show_windows_processes = !app.cfg.metrics.show_windows_processes;
-            super::save_config(app);
-            super::invalidate_windows(app);
-        }
         SettingsAction::ToggleAutoCleanup => {
             let app = unsafe { &mut *ptr };
             app.cfg.retention.auto_cleanup = !app.cfg.retention.auto_cleanup;
             super::save_config(app);
             super::invalidate_windows(app);
         }
-        SettingsAction::ToggleMediaExempt => {
+        SettingsAction::ToggleMediaStatus => {
             let app = unsafe { &mut *ptr };
-            app.cfg.advanced.media_exempt_idle = !app.cfg.advanced.media_exempt_idle;
+            app.cfg.advanced.media_status_detection = !app.cfg.advanced.media_status_detection;
             super::save_config(app);
             super::invalidate_windows(app);
         }
@@ -1384,6 +1377,18 @@ fn draw_top_bar(app: &mut App, hdc: HDC, w: i32, h: i32, live: &crate::live::Liv
         app.scale(40),
     );
     draw_text(hdc, state_text, &state_rc, c_muted(), DT_LEFT, font_ui);
+    // 新计时口径说明：运行即计入，可与其他程序重叠
+    let state_w = text_width(hdc, state_text, font_ui);
+    let note_x = dot_x + dot_r + app.scale(6) + state_w + app.scale(14);
+    let note_rc = rect(note_x, app.scale(8), w - app.scale(206), app.scale(38));
+    draw_text(
+        hdc,
+        crate::live::TIMING_NOTE,
+        &note_rc,
+        c_muted(),
+        DT_LEFT,
+        font_small,
+    );
 
     // 右侧标签页
     let tabs = [
@@ -1588,8 +1593,8 @@ enum DisplayItem {
 fn build_display_items(app: &App, live: &crate::live::LiveState) -> (Vec<DisplayItem>, Vec<usize>) {
     let cfg = &app.cfg;
     let st = &app.panel_state;
-    let (show_bg, show_win) = group_filter(cfg);
-    let mut indices = visible_row_indices(&live.processes, &st.search, show_bg, show_win);
+    let show_bg = group_filter(cfg);
+    let mut indices = visible_row_indices(&live.processes, &st.search, show_bg);
     sort_row_indices(&live.processes, &mut indices, st.sort_key, st.sort_desc);
     let search_active = !st.search.trim().is_empty();
     let mut items: Vec<DisplayItem> = Vec::new();
@@ -2423,17 +2428,6 @@ fn draw_settings(app: &mut App, hdc: HDC, w: i32, h: i32) {
     draw_toggle(
         app,
         hdc,
-        "主列表显示“Windows 进程”分组",
-        cfg.metrics.show_windows_processes,
-        y,
-        lx,
-        left_right,
-        SettingsAction::ToggleShowWindows,
-    );
-    y += step;
-    draw_toggle(
-        app,
-        hdc,
         "每月自动清理最早一天明细（保留日汇总）",
         cfg.retention.auto_cleanup,
         y,
@@ -2445,18 +2439,18 @@ fn draw_settings(app: &mut App, hdc: HDC, w: i32, h: i32) {
     draw_toggle(
         app,
         hdc,
-        "媒体播放（含后台音乐）期间不计空闲",
-        cfg.advanced.media_exempt_idle,
+        "空闲时检测媒体播放（仅状态展示，不影响计时）",
+        cfg.advanced.media_status_detection,
         y,
         lx,
         left_right,
-        SettingsAction::ToggleMediaExempt,
+        SettingsAction::ToggleMediaStatus,
     );
     y += step;
     draw_stepper(
         app,
         hdc,
-        "空闲阈值（秒）",
+        "空闲状态显示阈值（秒，不影响计时）",
         &format!("{} s", cfg.general.idle_threshold_s),
         y,
         lx,
@@ -2646,7 +2640,7 @@ fn draw_settings(app: &mut App, hdc: HDC, w: i32, h: i32) {
     let info_y = list_y + app.scale((EXCL_VISIBLE_ROWS as i32) * 30 + 28);
     let info = format!(
         "输入进程映像名（如 notepad.exe，多个用逗号/空格分隔）后点击“添加”；\n\
-         排除项立即生效，其媒体会话也不参与空闲豁免。\n\n\
+         排除项立即生效（不计时、不在列表显示，其媒体会话也不参与状态检测）。\n\n\
          数据目录：{}\n\
          小组件宿主：{}\n\
          隐私边界：只记录进程名/分组与时间段；不读取窗口标题、网址或页面内容；不采集键鼠/剪贴板/截屏；默认不落盘完整路径；全程无网络请求。\n\

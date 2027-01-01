@@ -112,21 +112,27 @@ pub struct Sample {
     pub wall_utc_ms: i64,
     /// 采样时刻本地时区相对 UTC 的偏移秒数（东八区为 +28800）。
     pub local_offset_sec: i32,
+    /// 前台窗口归属（仅用于界面展示"当前前台进程"与高亮，不再决定计时归属）。
     pub foreground: Foreground,
-    /// 距上次键鼠输入的毫秒数（`GetLastInputInfo` 口径）。
+    /// 采样时刻正在运行的进程映像名列表（同名去重前可含重复）。
+    /// 自 1.3.0 起运行即计入：列表中的每个非系统、非排除进程名都会独立累计时长，可相互重叠。
+    pub running_processes: Vec<String>,
+    /// 距上次键鼠输入的毫秒数（`GetLastInputInfo` 口径；仅用于界面状态显示，空闲仍计入时长）。
     pub idle_ms: u32,
     /// 当前会话是否锁屏（或已断开）。
     pub locked: bool,
     /// 系统是否处于休眠/待机。
     pub suspended: bool,
-    /// 系统当前是否有媒体在播放（原始值，未去抖；含后台音乐）。
+    /// 系统当前是否有媒体在播放（原始值，未去抖；仅用于界面状态展示，不影响计时归属）。
     pub media_playing_raw: bool,
 }
 
 /// 片段结束原因（与数据库 `usage_session.end_reason` 枚举一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EndReason {
+    /// 旧版前台切换口径遗留值，仅用于兼容历史记录。
     Switch,
+    /// 旧版空闲口径遗留值，仅用于兼容历史记录。
     Idle,
     Lock,
     Suspend,
@@ -134,6 +140,8 @@ pub enum EndReason {
     Exit,
     DayBoundary,
     UnknownGap,
+    /// 进程退出（或不再计入）时结束该进程的片段；其他仍在运行的进程继续累计。
+    ProcessExit,
 }
 
 impl EndReason {
@@ -147,11 +155,15 @@ impl EndReason {
             EndReason::Exit => "exit",
             EndReason::DayBoundary => "day_boundary",
             EndReason::UnknownGap => "unknown_gap",
+            EndReason::ProcessExit => "process_exit",
         }
     }
 }
 
-/// 经状态机确认后落库的使用片段（进程名归并后的前台时间段）。
+/// 经状态机确认后落库的使用片段（同一进程名的一段连续运行时间）。
+///
+/// 自 1.3.0 起多个进程同时运行时各自生成片段，同一时段允许重叠，
+/// 因此同一日所有片段 `duration_s` 之和可能大于实际经过时间。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageSegment {
     /// 进程映像名（同一进程名大小写以首次出现为准）。

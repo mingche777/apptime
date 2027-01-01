@@ -4,9 +4,10 @@
 //! AppTime 主体二进制（M5 / v1.0）：后台常驻采集 + 存储接线 + 托盘/主面板/桌面小组件 + 开机自启/配置热更新。
 //!
 //! 线程：
-//! - 采集线程（本文件 `collector_loop`）：1s 采样（`WindowsCollector`）→ 状态机 → `TrackerCore`
-//!   → `StorageWriter`（SQLite WAL），每 2s 采样全量进程指标（`NtQuerySystemInformation`），
-//!   并把实时状态发布到 `LiveHandle` 供 UI 每秒读取；
+//! - 采集线程（本文件 `collector_loop`）：1s 采样（`WindowsCollector` + 全量进程快照）：
+//!   按 v1.3.0 口径"运行即计入"（所有非系统、非排除的运行进程并行累计，可重叠；空闲仍计入；
+//!   锁屏/休眠/暂停不计），经状态机 → `TrackerCore` → `StorageWriter`（SQLite WAL）；
+//!   每 2s 刷新全量进程指标（CPU/内存/分组/PID 明细），并把实时状态发布到 `LiveHandle` 供 UI 每秒读取；
 //! - UI 线程（`apptime::ui::run`）：Win32 消息循环（托盘 + 主面板 + 桌面小组件）。
 //!
 //! 退出：UI 收到退出命令后返回；主线程发送 `Command::Shutdown` 给采集线程并 join，
@@ -39,6 +40,7 @@ const USAGE: &str = "apptime — Windows 按进程口径应用使用时间工具
   --no-widget             不创建桌面小组件\n\
   --widget-fallback       强制桌面小组件使用置顶浮窗降级（验证降级路径；正常使用中可在小组件右键菜单/托盘菜单切换“总在最上面/沉到最下面”）\n\
   --smoke-exit-ms <毫秒>  启动后自动正常退出（验证/冒烟）\n\
+  --simulate-locked-file <文件>  验证/调试：文件存在时按锁屏处理（用于验证锁屏停止计时，不影响正常使用）\n\
   --version               显示版本\n\
   --help, -h              显示本帮助\n";
 
@@ -49,6 +51,7 @@ struct Args {
     no_widget: bool,
     widget_fallback: bool,
     smoke_exit_ms: Option<u64>,
+    simulate_locked_file: Option<PathBuf>,
     version: bool,
     help: bool,
 }
@@ -71,6 +74,12 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or("--smoke-exit-ms 需要毫秒参数".to_string())?;
                 args.smoke_exit_ms = Some(v.parse::<u64>().map_err(|e| e.to_string())?);
             }
+            "--simulate-locked-file" => {
+                let v = it
+                    .next()
+                    .ok_or("--simulate-locked-file 需要文件路径".to_string())?;
+                args.simulate_locked_file = Some(PathBuf::from(v));
+            }
             "--version" => args.version = true,
             "--help" | "-h" => args.help = true,
             other => return Err(format!("未知参数：{other}")),
@@ -89,6 +98,7 @@ struct CollectorInit {
     offset_sec: i32,
     process_started_at: Instant,
     metrics_trace: bool,
+    simulate_locked_file: Option<PathBuf>,
 }
 
 fn now_wall_ms() -> i64 {
@@ -326,12 +336,17 @@ fn real_main() -> i32 {
         Err(e) => log_line(&log_path, &format!("retention check failed: {e}")),
     }
 
-    // 采集依赖：解析器（含自身 PID 与排除列表）、写缓冲、实时状态
+    // 采集依赖：解析器（含自身 PID/进程名与排除列表）、写缓冲、实时状态
+    let self_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "apptime.exe".to_string());
     let resolver = ProcessResolver::new(
         default_process_rules(),
         cfg.privacy.exclude_processes.clone(),
     )
-    .with_self_pid(std::process::id());
+    .with_self_pid(std::process::id())
+    .with_self_name(&self_name);
     let writer = StorageWriter::new(store, cfg.writer_config());
     let live = LiveHandle::new();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -347,10 +362,11 @@ fn real_main() -> i32 {
         offset_sec,
         process_started_at,
         metrics_trace: std::env::var_os("APPTIME_METRICS_TRACE").is_some(),
+        simulate_locked_file: args.simulate_locked_file.clone(),
     };
     let media_whitelist = default_media_whitelist();
     let idle_threshold_ms = timing.idle_threshold_ms;
-    let media_exempt_idle = timing.media_exempt_idle;
+    let media_status_detection = timing.media_status_detection;
     let collector_thread = std::thread::Builder::new()
         .name("apptime-collector".to_string())
         .spawn(move || {
@@ -359,7 +375,7 @@ fn real_main() -> i32 {
                 resolver,
                 media_whitelist,
                 idle_threshold_ms,
-                media_exempt_idle,
+                media_status_detection,
             );
         });
 
@@ -409,7 +425,7 @@ fn collector_loop(
     resolver: ProcessResolver,
     media_whitelist: Vec<String>,
     idle_threshold_ms: i64,
-    media_exempt_idle: bool,
+    media_status_detection: bool,
 ) {
     let CollectorInit {
         writer,
@@ -421,6 +437,7 @@ fn collector_loop(
         offset_sec,
         process_started_at,
         metrics_trace,
+        simulate_locked_file,
     } = init;
     let tracker_resolver = resolver;
 
@@ -428,8 +445,9 @@ fn collector_loop(
         tracker_resolver.clone(),
         media_whitelist,
         idle_threshold_ms,
-        media_exempt_idle,
+        media_status_detection,
     );
+    collector.set_lock_override_file(simulate_locked_file.clone());
     let mut metrics_sampler = ProcessMetricsSampler::with_default_buffer();
 
     let mut tracker = match TrackerCore::new(
@@ -456,10 +474,12 @@ fn collector_loop(
     log_line(
         &log_path,
         &format!(
-            "collector started sample_ms={} metrics_every_ticks={} media_available={:?} metrics_buffer_bytes={} startup_ms={}",
+            "collector started sample_ms={} metrics_every_ticks={} timing_mode=all_running overlap=true idle_counts=true media_status_detect={} media_available={:?} lock_override={:?} metrics_buffer_bytes={} startup_ms={}",
             sample_ms,
             metrics_every,
+            media_status_detection,
             collector.media_availability(),
+            collector.lock_override_file().map(|p| p.display().to_string()),
             metrics_sampler.capacity(),
             process_started_at.elapsed().as_millis()
         ),
@@ -468,6 +488,8 @@ fn collector_loop(
     let mut tick_no: u64 = 0;
     let mut next_tick = Instant::now() + interval;
     let mut shutdown_done = false;
+    let mut last_running: Vec<String> = Vec::new();
+    let mut last_state: Option<apptime::domain::model::SessionState> = None;
 
     loop {
         let wait = next_tick.saturating_duration_since(Instant::now());
@@ -481,7 +503,7 @@ fn collector_loop(
                     collector.apply_config(
                         &new_cfg.privacy.exclude_processes,
                         new_timing.idle_threshold_ms,
-                        new_timing.media_exempt_idle,
+                        new_timing.media_status_detection,
                     );
                     let new_sample_ms = new_cfg.general.sample_interval_ms;
                     interval = Duration::from_millis(new_sample_ms);
@@ -490,11 +512,11 @@ fn collector_loop(
                     log_line(
                             &log_path,
                             &format!(
-                                "collector config applied sample_ms={} idle_ms={} metrics_every_ticks={} media_exempt={} media_available={:?} excluded=[{}]",
+                                "collector config applied sample_ms={} idle_ms={} metrics_every_ticks={} media_status_detect={} media_available={:?} excluded=[{}]",
                                 new_sample_ms,
                                 new_timing.idle_threshold_ms,
                                 metrics_every,
-                                new_timing.media_exempt_idle,
+                                new_timing.media_status_detection,
                                 collector.media_availability(),
                                 new_cfg.privacy.exclude_processes.join(",")
                             ),
@@ -516,27 +538,35 @@ fn collector_loop(
             }
         }
 
-        // 1) 采样 + 状态机 + 写缓冲
-        let sample = collector.poll();
-        if let Err(e) = tracker.observe(&sample) {
-            log_line(&log_path, &format!("observe/store error: {e}"));
-        }
+        // 1) 每 tick 采样一帧界面状态 + 一次全量进程快照
+        //    （快照既提供"运行即计入"的当前运行进程集合，也用于每 metrics_every tick 刷新指标行）
+        let mut sample = collector.poll();
+        let metrics_due = tick_no.is_multiple_of(metrics_every);
+        match metrics_sampler.sample() {
+            Ok(snap) => {
+                if metrics_trace && metrics_due {
+                    log_line(
+                        &log_path,
+                        &format!(
+                            "metrics snapshot_ms={:.3} processes={} buffer_bytes={}",
+                            snap.sample_ms,
+                            snap.process_count,
+                            metrics_sampler.capacity()
+                        ),
+                    );
+                }
+                let self_pid = std::process::id();
+                let running: Vec<String> = snap
+                    .entries
+                    .iter()
+                    .filter(|e| e.pid != self_pid)
+                    .map(|e| e.name.clone())
+                    .collect();
+                last_running = running.clone();
+                sample.running_processes = running;
 
-        // 2) 每 2s 刷新全量进程指标（CPU/内存/分组/PID 明细）
-        if tick_no.is_multiple_of(metrics_every) {
-            match metrics_sampler.sample() {
-                Ok(snap) => {
-                    if metrics_trace {
-                        log_line(
-                            &log_path,
-                            &format!(
-                                "metrics snapshot_ms={:.3} processes={} buffer_bytes={}",
-                                snap.sample_ms,
-                                snap.process_count,
-                                metrics_sampler.capacity()
-                            ),
-                        );
-                    }
+                // 每 2s 刷新全量进程指标（CPU/内存/分组/PID 明细；系统进程在归并时过滤）
+                if metrics_due {
                     let metrics: Vec<ProcessMetricInput> = snap
                         .entries
                         .iter()
@@ -570,12 +600,31 @@ fn collector_loop(
                         now_wall_ms(),
                     );
                 }
-                Err(e) => {
-                    if tick_no.is_multiple_of(metrics_every * 30) {
-                        log_line(&log_path, &format!("process metrics sample failed: {e}"));
-                    }
+            }
+            Err(e) => {
+                // 快照失败时沿用上一次运行进程集合，避免误关全部打开片段
+                sample.running_processes = last_running.clone();
+                if tick_no.is_multiple_of(metrics_every * 30) {
+                    log_line(&log_path, &format!("process metrics sample failed: {e}"));
                 }
             }
+        }
+
+        // 2) 状态机 + 多进程并行累计 + 写缓冲
+        if let Err(e) = tracker.observe(&sample) {
+            log_line(&log_path, &format!("observe/store error: {e}"));
+        }
+        let cur_state = tracker.state();
+        if last_state != Some(cur_state) {
+            log_line(
+                &log_path,
+                &format!(
+                    "session state {} -> {}",
+                    last_state.map(|s| s.as_str()).unwrap_or("none"),
+                    cur_state.as_str()
+                ),
+            );
+            last_state = Some(cur_state);
         }
 
         // 3) 发布实时状态

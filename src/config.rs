@@ -2,7 +2,7 @@
 //!
 //! - 数据目录默认 `%LOCALAPPDATA%\AppTimeTracker\`，可用 `--data-dir` 覆盖；
 //! - `config.toml` 人类可读、缺失字段取默认值；保存时整体写回；
-//! - M3 用到采样/空闲阈值、媒体豁免、排除列表、自动清理、桌面小组件与主列表排序等设置；
+//! - M3 用到采样/空闲显示阈值、媒体状态检测、排除列表、自动清理、桌面小组件与主列表排序等设置；
 //!   开机自启（Run 键读写）按方案属于 M4，本模块只保存 `start_on_login` 字段。
 
 use std::fs;
@@ -113,8 +113,8 @@ impl Default for GeneralConfig {
 #[serde(default)]
 pub struct MetricsConfig {
     pub interval_ms: u64,
+    /// 主列表是否显示"后台进程"分组；"Windows 进程"分组自 1.3.0 起固定排除（不计时也不显示）。
     pub show_background_processes: bool,
-    pub show_windows_processes: bool,
 }
 
 impl Default for MetricsConfig {
@@ -122,7 +122,6 @@ impl Default for MetricsConfig {
         Self {
             interval_ms: 2000,
             show_background_processes: true,
-            show_windows_processes: true,
         }
     }
 }
@@ -233,14 +232,17 @@ impl Default for UpdateConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AdvancedConfig {
-    pub media_exempt_idle: bool,
+    /// 空闲时检测系统媒体播放（GSMTC/WASAPI，含后台音乐）仅用于界面状态展示；
+    /// 自 1.3.0 起不影响时长归属。兼容读取旧配置键 `media_exempt_idle`。
+    #[serde(alias = "media_exempt_idle")]
+    pub media_status_detection: bool,
     pub backtrack_idle: bool,
 }
 
 impl Default for AdvancedConfig {
     fn default() -> Self {
         Self {
-            media_exempt_idle: true,
+            media_status_detection: true,
             backtrack_idle: false,
         }
     }
@@ -341,12 +343,12 @@ impl Config {
         }
     }
 
-    /// 状态机计时配置。
+    /// 状态机计时配置（v1.3.0：运行即计入，空闲仅用于界面状态显示）。
     pub fn timing_config(&self) -> TimingConfig {
         TimingConfig {
             sample_interval_ms: self.general.sample_interval_ms as i64,
             idle_threshold_ms: self.general.idle_threshold_s.saturating_mul(1000) as i64,
-            media_exempt_idle: self.advanced.media_exempt_idle,
+            media_status_detection: self.advanced.media_status_detection,
             gap_factor: 5,
         }
     }
@@ -409,7 +411,7 @@ mod tests {
         assert_eq!(c.general.sample_interval_ms, 1000);
         assert_eq!(c.general.idle_threshold_s, 60);
         assert_eq!(c.metrics.interval_ms, 2000);
-        assert!(c.advanced.media_exempt_idle);
+        assert!(c.advanced.media_status_detection);
         assert!(c.ui.widget_enabled);
         assert!((c.ui.widget_opacity - 0.85).abs() < 1e-9);
         assert_eq!(c.ui.widget_show_top_n, 5);
@@ -576,7 +578,6 @@ backtrack_idle = true
         assert_eq!(c.general.theme, "dark");
         assert_eq!(c.metrics.interval_ms, 3000);
         assert!(!c.metrics.show_background_processes);
-        assert!(!c.metrics.show_windows_processes);
         assert_eq!(c.privacy.exclude_processes, vec!["notepad.exe", "Bank.exe"]);
         assert!(c.privacy.store_process_path);
         assert!(!c.retention.auto_cleanup);
@@ -593,8 +594,13 @@ backtrack_idle = true
         assert_eq!(c.ui.widget_w, Some(340));
         assert_eq!(c.ui.widget_h, Some(380));
         assert!(!c.update.check_on_start);
-        assert!(!c.advanced.media_exempt_idle);
+        assert!(!c.advanced.media_status_detection);
         assert!(c.advanced.backtrack_idle);
+        // 保存时写新键名，不再写旧键 media_exempt_idle / 已移除的 show_windows_processes
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(saved.contains("media_status_detection = false"));
+        assert!(!saved.contains("media_exempt_idle"));
+        assert!(!saved.contains("show_windows_processes"));
     }
 
     #[test]
@@ -615,11 +621,11 @@ backtrack_idle = true
         c.storage.flush_interval_s = 5;
         c.retention.auto_cleanup = false;
         c.general.idle_threshold_s = 12;
-        c.advanced.media_exempt_idle = false;
+        c.advanced.media_status_detection = false;
         let t = c.timing_config();
         assert_eq!(t.sample_interval_ms, 1000);
         assert_eq!(t.idle_threshold_ms, 12_000);
-        assert!(!t.media_exempt_idle);
+        assert!(!t.media_status_detection);
         assert_eq!(c.writer_config().flush_interval_ms, 5000);
         assert!(!c.retention_config().auto_cleanup);
     }

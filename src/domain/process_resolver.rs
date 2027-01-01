@@ -20,12 +20,13 @@ pub struct Classified {
     pub hidden: bool,
 }
 
-/// 进程解析器：规则 + 排除列表 + 自身 PID。
+/// 进程解析器：规则 + 排除列表 + 自身 PID / 进程名（同名多实例也不计时、不显示）。
 #[derive(Debug, Clone)]
 pub struct ProcessResolver {
     rules: ProcessRules,
     excluded: HashSet<String>,
     self_pid: Option<u32>,
+    self_name: Option<String>,
 }
 
 impl ProcessResolver {
@@ -43,12 +44,26 @@ impl ProcessResolver {
             rules,
             excluded,
             self_pid: None,
+            self_name: None,
         }
     }
 
     pub fn with_self_pid(mut self, self_pid: u32) -> Self {
         self.self_pid = Some(self_pid);
         self
+    }
+
+    /// 设置本工具进程映像名（如 `apptime.exe`）：所有同名实例均不计时、不显示。
+    pub fn with_self_name(mut self, name: &str) -> Self {
+        let key = process_key(name);
+        self.self_name = if key.is_empty() { None } else { Some(key) };
+        self
+    }
+
+    fn is_self_name(&self, name: &str) -> bool {
+        self.self_name
+            .as_deref()
+            .is_some_and(|s| s == process_key(name))
     }
 
     pub fn set_self_pid(&mut self, self_pid: u32) {
@@ -63,7 +78,7 @@ impl ProcessResolver {
         &self.rules
     }
 
-    /// 热更新排除列表（不计时、不显示；媒体豁免同样跳过这些进程）。
+    /// 热更新排除列表（不计时、不显示；媒体状态检测同样跳过这些进程）。
     pub fn set_excluded<I, S>(&mut self, excluded: I)
     where
         I: IntoIterator<Item = S>,
@@ -76,7 +91,7 @@ impl ProcessResolver {
             .collect();
     }
 
-    /// 排除列表（不计时、不在列表中显示；其媒体会话也不参与空闲豁免）。不区分大小写。
+    /// 排除列表（不计时、不在列表中显示；其媒体会话也不参与媒体状态检测）。不区分大小写。
     pub fn is_excluded(&self, name: &str) -> bool {
         self.excluded.contains(&process_key(name))
     }
@@ -88,9 +103,27 @@ impl ProcessResolver {
         names
     }
 
-    /// 平台层的"强制排除"：本工具自身 PID，或命中排除列表的进程名。
+    /// 平台层的"强制排除"：本工具自身 PID / 进程名，或命中排除列表的进程名。
     pub fn is_suppressed(&self, pid: u32, name: &str) -> bool {
-        self.self_pid == Some(pid) || self.is_excluded(name)
+        self.self_pid == Some(pid) || self.is_self_name(name) || self.is_excluded(name)
+    }
+
+    /// 该进程名是否应参与"运行即计入"的时长累计（v1.3.0 口径）。
+    ///
+    /// 排除：空名、用户排除列表、UWP 宿主隐藏项，以及按规则归入"Windows 进程"分组的系统进程
+    ///（System / svchost.exe / csrss.exe / dwm.exe 等）。此处仅按进程名与规则分类，
+    /// 无法判断可见窗口的进程按无可见窗口处理（规则表内的应用仍优先归入"应用"）。
+    pub fn is_timed_name(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let key = process_key(trimmed);
+        if key.is_empty() || self.is_excluded(&key) || self.is_self_name(trimmed) {
+            return false;
+        }
+        let c = self.classify(trimmed, false);
+        !c.hidden && c.group_kind != ProcessGroupKind::Windows
     }
 
     /// 按规则与"是否有可见顶层窗口"分类一个进程名。
@@ -166,9 +199,10 @@ impl ProcessResolver {
         }
     }
 
-    /// 同名进程归并 + 分组 + 过滤（自身 PID / 排除项 / 隐藏的 UWP 宿主）。
+    /// 同名进程归并 + 分组 + 过滤（自身 PID / 排除项 / 隐藏的 UWP 宿主 / "Windows 进程"分组）。
     ///
     /// 排除列表变更后由 `set_excluded` 热更新，下一次 `merge_rows` / `is_suppressed` 即生效。
+    /// 自 1.3.0 起系统进程（"Windows 进程"分组）既不计时也不在主列表显示，因此统一在此过滤。
     ///
     /// - 统计键 = 进程名（不区分大小写），同行内多个 PID 的 CPU%/内存累加；
     /// - `visible_pids` 为拥有可见顶层窗口的 PID 集合（含 UWP 映射后的真实进程 PID）；
@@ -195,7 +229,7 @@ impl ProcessResolver {
             }
             let name = safe_process_name(m.pid, &m.name);
             let key = process_key(&name);
-            if self.is_excluded(&key) {
+            if self.is_excluded(&key) || self.is_self_name(&name) {
                 continue;
             }
             let is_fg = foreground_pid == Some(m.pid);
@@ -223,7 +257,7 @@ impl ProcessResolver {
         let mut rows = Vec::with_capacity(acc.len());
         for (key, mut a) in acc {
             let c = self.classify(&a.name, a.has_visible);
-            if c.hidden {
+            if c.hidden || c.group_kind == ProcessGroupKind::Windows {
                 continue;
             }
             a.pids.sort_by_key(|p| p.pid);

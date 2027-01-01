@@ -1,4 +1,5 @@
-//! 媒体豁免纯逻辑测试：2 次确认去抖、三路信号聚合、WASAPI 峰值阈值、AUMID 排除、全屏几何判定。
+//! 媒体状态检测纯逻辑测试（仅用于界面展示，不影响计时）：2 次确认去抖、三路信号聚合、
+//! WASAPI 峰值阈值、AUMID 排除、全屏几何判定。
 
 use apptime::domain::media::{
     aumid_matches_excluded, peak_is_playing, rect_covers_monitor, MediaGate, MediaSignals,
@@ -9,7 +10,7 @@ use apptime::domain::media::{
 fn media_gate_requires_two_true_samples() {
     let mut g = MediaGate::new();
     assert!(!g.confirmed());
-    // 单次 true（短促提示音）不触发豁免
+    // 单次 true（短促提示音）不触发媒体状态确认
     assert!(!g.observe(true));
     assert!(!g.observe(false));
     assert!(!g.observe(true));

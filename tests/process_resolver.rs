@@ -274,10 +274,27 @@ fn merge_rows_aggregates_same_name_and_filters() {
     assert!((unknown.cpu_pct - 3.25).abs() < f32::EPSILON);
     assert_eq!(unknown.mem_bytes, 45);
 
-    // Windows 进程
-    let system = rows.iter().find(|x| x.process_name == "System").unwrap();
-    assert_eq!(system.group_kind, ProcessGroupKind::Windows);
-    assert!(!system.is_foreground);
+    // 自 1.3.0 起"Windows 进程"分组固定排除：不计时也不在主列表显示
+    assert!(!rows.iter().any(|x| x.process_name == "System"));
+    assert!(!r.is_timed_name("System"));
+    assert!(!r.is_timed_name("System Idle Process"));
+    assert!(!r.is_timed_name("svchost.exe"));
+    assert!(r.is_timed_name("chrome.exe"));
+    assert!(r.is_timed_name("unknown.exe"));
+    assert!(!r.is_timed_name("1Password.exe"));
+    // 默认规则表中的系统进程（csrss/dwm 等）同样不计时
+    let default_r = ProcessResolver::new(default_process_rules(), Vec::<String>::new());
+    assert!(!default_r.is_timed_name("csrss.exe"));
+    assert!(!default_r.is_timed_name("dwm.exe"));
+    assert!(!default_r.is_timed_name("System"));
+    assert!(default_r.is_timed_name("QQMusic.exe"));
+    assert!(default_r.is_timed_name("Code.exe"));
+    // 本工具自身进程名（含多实例）不计时、不在列表显示
+    let self_r = ProcessResolver::new(default_process_rules(), Vec::<String>::new())
+        .with_self_name("apptime.exe");
+    assert!(!self_r.is_timed_name("apptime.exe"));
+    assert!(!self_r.is_timed_name("AppTime.EXE"));
+    assert!(self_r.is_timed_name("QQMusic.exe"));
 
     // UWP 真实进程（可见）→ 应用，回退显示名
     let settings = rows
@@ -288,12 +305,12 @@ fn merge_rows_aggregates_same_name_and_filters() {
     assert_eq!(settings.group_label.as_deref(), Some("SystemSettings.exe"));
 
     // 输出按进程名排序（不区分大小写，稳定确定）
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         rows.iter()
             .map(|x| x.process_name.as_str())
             .collect::<Vec<_>>(),
-        vec!["chrome.exe", "System", "SystemSettings.exe", "unknown.exe"]
+        vec!["chrome.exe", "SystemSettings.exe", "unknown.exe"]
     );
 }
 

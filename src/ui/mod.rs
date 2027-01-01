@@ -282,7 +282,7 @@ pub fn config_file_hash(path: &Path) -> Option<u64> {
     std::fs::read(path).ok().map(|b| hash_bytes(&b))
 }
 
-/// 通知采集线程应用新配置（排除列表/采样/空闲阈值/媒体豁免/flush 间隔等热更新）。
+/// 通知采集线程应用新配置（排除列表/采样/空闲显示阈值/媒体状态检测/flush 间隔等热更新）。
 pub fn notify_collector_config(app: &App) {
     if let Err(e) = app.cmd_tx.send(Command::ReloadConfig(app.cfg.clone())) {
         log_line(&app.log_path, &format!("send reload config failed: {e}"));
@@ -1130,12 +1130,9 @@ pub fn send_clear_all(app: &mut App) -> Receiver<Result<(), String>> {
     rx
 }
 
-/// 把配置里的进程分组过滤状态取出（供面板绘制使用）。
-pub fn group_filter(cfg: &Config) -> (bool, bool) {
-    (
-        cfg.metrics.show_background_processes,
-        cfg.metrics.show_windows_processes,
-    )
+/// 把配置里的进程分组过滤状态取出（供面板绘制使用；Windows 系统进程固定排除）。
+pub fn group_filter(cfg: &Config) -> bool {
+    cfg.metrics.show_background_processes
 }
 
 /// 小组件/主面板共用的状态颜色。
