@@ -1,0 +1,32 @@
+# 全屏媒体兜底白名单（仅当 GSMTC 与 WASAPI 均未检测到播放时使用；严格限定应用类型，避免误判）
+# 匹配进程映像名（不区分大小写）。
+
+[media]
+apps = [
+  "chrome.exe",
+  "msedge.exe",
+  "firefox.exe",
+  "brave.exe",
+  "opera.exe",
+  "vivaldi.exe",
+  "vlc.exe",
+  "mpv.exe",
+  "potplayer.exe",
+  "potplayermini.exe",
+  "potplayermini64.exe",
+  "wmplayer.exe",
+  "music.ui.exe",
+  "video.ui.exe",
+  "cloudmusic.exe",
+  "qqmusic.exe",
+  "spotify.exe",
+  "zoom.exe",
+  "teams.exe",
+  "ms-teams.exe",
+  "wemeetapp.exe",
+  "discord.exe",
+  "qqlive.exe",
+  "bilibili.exe",
+  "iyf.exe",
+  "youku.exe",
+]

@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    name: Build, test & package (Windows)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # 可选代码签名：在仓库 Settings → Secrets 配置这两个 secret 后自动签名；留空则构建未签名安装包。
+      SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+      SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Install NSIS 3.x
+        run: choco install nsis -y --no-progress
+
+      - name: Build per-user installer and checksums
+        shell: pwsh
+        run: |
+          if ($env:SIGN_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+            ./scripts/build_installer.ps1 -SignPfx $pfx -SignPassword $env:SIGN_PFX_PASSWORD
+          } else {
+            Write-Host 'Code signing secrets not configured (optional); building unsigned installer.'
+            ./scripts/build_installer.ps1
+          }
+
+      - name: Show artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Format-Table Name, Length, LastWriteTime -AutoSize
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppTimeTracker-installer-${{ github.ref_name }}
+          path: |
+            dist/AppTimeTracker-Setup-*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

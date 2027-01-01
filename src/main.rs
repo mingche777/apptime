@@ -1,0 +1,669 @@
+//! AppTime 主体二进制（M5 / v1.0）：后台常驻采集 + 存储接线 + 托盘/主面板/桌面小组件 + 开机自启/配置热更新。
+//!
+//! 线程：
+//! - 采集线程（本文件 `collector_loop`）：1s 采样（`WindowsCollector`）→ 状态机 → `TrackerCore`
+//!   → `StorageWriter`（SQLite WAL），每 2s 采样全量进程指标（`NtQuerySystemInformation`），
+//!   并把实时状态发布到 `LiveHandle` 供 UI 每秒读取；
+//! - UI 线程（`apptime::ui::run`）：Win32 消息循环（托盘 + 主面板 + 桌面小组件）。
+//!
+//! 退出：UI 收到退出命令后返回；主线程发送 `Command::Shutdown` 给采集线程并 join，
+//! 采集线程结束当前片段、flush 写缓冲、清除 `run_marker`（正常退出标记）。
+
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use apptime::autostart;
+use apptime::config::{default_data_dir, AppPaths, Config};
+use apptime::domain::model::{Foreground, ProcessMetricInput};
+use apptime::domain::process_resolver::ProcessResolver;
+use apptime::domain::rules::{default_media_whitelist, default_process_rules};
+use apptime::domain::session_state::local_day_string;
+use apptime::live::{Command, LiveHandle};
+use apptime::platform::windows::collector::WindowsCollector;
+use apptime::platform::windows::process::{local_offset_seconds, visible_process_ids};
+use apptime::platform::windows::process_metrics::ProcessMetricsSampler;
+use apptime::platform::Collector;
+use apptime::runtime::TrackerCore;
+use apptime::storage::{now_unix_sec, run_if_due, StorageConfig, StorageWriter, Store};
+use apptime::ui::{self, log_line, UiFlags};
+
+const USAGE: &str = "apptime — Windows 按进程口径应用使用时间工具\n\
+用法: apptime [选项]\n\
+  --data-dir <目录>       覆盖数据目录（默认 %LOCALAPPDATA%\\AppTimeTracker）\n\
+  --autostart             开机自启静默模式（不弹任何窗口/首次引导，仅托盘+小组件并立即采集）\n\
+  --no-widget             不创建桌面小组件\n\
+  --widget-fallback       强制桌面小组件使用置顶浮窗降级（验证降级路径）\n\
+  --smoke-exit-ms <毫秒>  启动后自动正常退出（验证/冒烟）\n\
+  --version               显示版本\n\
+  --help, -h              显示本帮助\n";
+
+#[derive(Debug, Default)]
+struct Args {
+    data_dir: Option<PathBuf>,
+    autostart: bool,
+    no_widget: bool,
+    widget_fallback: bool,
+    smoke_exit_ms: Option<u64>,
+    version: bool,
+    help: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--data-dir" => {
+                let v = it.next().ok_or("--data-dir 需要路径参数".to_string())?;
+                args.data_dir = Some(PathBuf::from(v));
+            }
+            "--autostart" => args.autostart = true,
+            "--no-widget" => args.no_widget = true,
+            "--widget-fallback" => args.widget_fallback = true,
+            "--smoke-exit-ms" => {
+                let v = it
+                    .next()
+                    .ok_or("--smoke-exit-ms 需要毫秒参数".to_string())?;
+                args.smoke_exit_ms = Some(v.parse::<u64>().map_err(|e| e.to_string())?);
+            }
+            "--version" => args.version = true,
+            "--help" | "-h" => args.help = true,
+            other => return Err(format!("未知参数：{other}")),
+        }
+    }
+    Ok(args)
+}
+
+struct CollectorInit {
+    writer: StorageWriter,
+    cfg: Config,
+    live: LiveHandle,
+    cmd_rx: mpsc::Receiver<Command>,
+    log_path: PathBuf,
+    recovery_notice: Option<String>,
+    offset_sec: i32,
+    process_started_at: Instant,
+    metrics_trace: bool,
+}
+
+fn now_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn main() {
+    let code = real_main();
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
+    let process_started_at = Instant::now();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    if args.help {
+        println!("{USAGE}");
+        return 0;
+    }
+    if args.version {
+        println!("apptime {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    let paths = AppPaths::resolve(args.data_dir.as_deref());
+    if let Err(e) = paths.ensure_dirs() {
+        eprintln!("无法创建数据目录 {}: {e}", paths.data_dir.display());
+        return 1;
+    }
+    let log_path = paths.log_path.clone();
+
+    // 单实例：按数据目录派生互斥体名。
+    // - 普通重复启动：通知已有实例弹出主面板后退出（方案 7.3）；
+    // - --autostart 重复启动（如登录脚本/用户误触发）：静默退出，绝不弹面板（M4）。
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    paths
+        .data_dir
+        .display()
+        .to_string()
+        .to_lowercase()
+        .hash(&mut hasher);
+    let mutex_name = format!(
+        "Local\\AppTimeTracker_SingleInstance_{:016x}",
+        hasher.finish()
+    );
+    let mutex_w = ui::win32::wide(&mutex_name);
+    let mutex = unsafe { ui::win32::CreateMutexW(std::ptr::null_mut(), 1, mutex_w.as_ptr()) };
+    if unsafe { ui::win32::GetLastError() } == 183 {
+        // ERROR_ALREADY_EXISTS
+        if args.autostart {
+            log_line(
+                &log_path,
+                "another instance is running; autostart duplicate exiting silently",
+            );
+        } else {
+            let cls = ui::win32::wide("AppTimeController");
+            let title = ui::win32::wide(&paths.data_dir.display().to_string());
+            let mut hwnd = std::ptr::null_mut();
+            for _ in 0..10 {
+                hwnd = unsafe { ui::win32::FindWindowW(cls.as_ptr(), title.as_ptr()) };
+                if !hwnd.is_null() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !hwnd.is_null() {
+                unsafe {
+                    ui::win32::PostMessageW(hwnd, ui::WM_SHOW_PANEL, 0, 0);
+                }
+            }
+            log_line(
+                &log_path,
+                "another instance is running; signaled show panel and exiting",
+            );
+        }
+        if !mutex.is_null() {
+            unsafe {
+                ui::win32::CloseHandle(mutex);
+            }
+        }
+        return 0;
+    }
+
+    let loaded = Config::load(&paths.config_path);
+    let mut cfg = loaded.config;
+    // 安装器首选项（M5）：安装/升级时写入 HKCU\Software\AppTimeTracker\StartOnLogin（DWORD）。
+    // 每次启动若存在则应用到配置并消费（删除该值），随后以 config.toml 为准：
+    // 保证安装/升级时的勾选（含取消勾选）不会被旧配置覆盖，也不影响安装后在设置页里的手动开关。
+    if let Some(pref) = autostart::consume_install_start_on_login_pref() {
+        cfg.general.start_on_login = pref;
+        if loaded.existed {
+            if let Err(e) = cfg.save(&paths.config_path) {
+                log_line(
+                    &log_path,
+                    &format!("save config with installer preference failed: {e}"),
+                );
+            }
+        }
+        log_line(
+            &log_path,
+            &format!("installer autostart preference applied start_on_login={pref}"),
+        );
+    }
+    let first_run = !loaded.existed && !args.autostart;
+    if let Some(err) = &loaded.parse_error {
+        log_line(
+            &log_path,
+            &format!("config parse error, using defaults: {err}"),
+        );
+    }
+    // 首次运行：在开始计时前显示隐私与数据说明页（--autostart 静默启动除外）
+    if first_run {
+        log_line(&log_path, "first run: showing privacy notice page");
+        if !ui::first_run::show_privacy_page() {
+            log_line(
+                &log_path,
+                "first run privacy page closed without acknowledgement; exiting",
+            );
+            return 0;
+        }
+        log_line(&log_path, "first run privacy notice acknowledged");
+    }
+    if !loaded.existed {
+        // 首次运行（或说明页已确认）落盘一份默认配置，便于用户直接编辑
+        let _ = cfg.save(&paths.config_path);
+    }
+
+    // 开机自启：启动时把配置与系统 Run/StartupApproved 项对齐（路径变化自动修复；系统禁用状态保留）
+    let default_dir = default_data_dir();
+    let (autostart_available, autostart_reason) = autostart::availability(&paths.data_dir);
+    let autostart_keys = autostart::AutostartKeys::default_keys();
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let expected = autostart::expected_command(&exe, &paths.data_dir, &default_dir);
+            match autostart::reconcile_on_start(
+                &autostart_keys,
+                cfg.general.start_on_login,
+                &expected,
+                autostart_available,
+            ) {
+                Ok(action) => log_line(
+                    &log_path,
+                    &format!(
+                        "autostart reconcile action={} value_name={} available={} start_on_login={} reason={:?} command={}",
+                        action.as_str(),
+                        autostart_keys.value_name,
+                        autostart_available,
+                        cfg.general.start_on_login,
+                        autostart_reason,
+                        expected
+                    ),
+                ),
+                Err(e) => log_line(&log_path, &format!("autostart reconcile failed: {e}")),
+            }
+        }
+        Err(e) => log_line(&log_path, &format!("autostart resolve exe failed: {e}")),
+    }
+
+    log_line(
+        &log_path,
+        &format!(
+            "start apptime version={} pid={} data_dir={} sample_ms={} idle_s={} metrics_ms={} widget_enabled={} autostart={} start_on_login={} parse_reloaded=true",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            paths.data_dir.display(),
+            cfg.general.sample_interval_ms,
+            cfg.general.idle_threshold_s,
+            cfg.metrics.interval_ms,
+            cfg.ui.widget_enabled,
+            args.autostart,
+            cfg.general.start_on_login
+        ),
+    );
+
+    // 打开存储（跟踪器模式：写 run_marker、检测上次异常退出）
+    let storage_cfg = StorageConfig {
+        store_process_path: cfg.privacy.store_process_path,
+        log_path: Some(paths.log_path.clone()),
+        busy_timeout_ms: 5000,
+    };
+    let store = match Store::open(&paths.db_path, &storage_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            log_line(&log_path, &format!("fatal: open store failed: {e}"));
+            eprintln!("无法打开数据库 {}: {e}", paths.db_path.display());
+            if !mutex.is_null() {
+                unsafe {
+                    ui::win32::CloseHandle(mutex);
+                }
+            }
+            return 1;
+        }
+    };
+    let recovery_notice = store.recovery_report().map(|r| {
+        format!(
+            "崩溃计数 {}，最后 flush 距恢复约 {} 秒",
+            r.crash_count,
+            r.lost_window_upper_bound_s.unwrap_or(0)
+        )
+    });
+    if let Some(r) = store.recovery_report() {
+        log_line(
+            &log_path,
+            &format!(
+                "recovered previous run marker={} crash_count={} lost_upper_bound_s={:?}",
+                r.previous_marker, r.crash_count, r.lost_window_upper_bound_s
+            ),
+        );
+    }
+
+    // 月度清理（启动时检查是否到点；只删最早一天明细、保留日汇总）
+    let offset_sec = local_offset_seconds();
+    let today = local_day_string(now_unix_sec(), offset_sec);
+    let month = today[..7.min(today.len())].to_string();
+    match run_if_due(&store, &month, &cfg.retention_config()) {
+        Ok(res) => {
+            if res.ran {
+                log_line(
+                    &log_path,
+                    &format!(
+                        "retention ran reason={:?} deleted_day={:?} deleted_sessions={} detail_days_remaining={}",
+                        res.reason, res.deleted_day, res.deleted_sessions, res.detail_days_remaining
+                    ),
+                );
+            }
+        }
+        Err(e) => log_line(&log_path, &format!("retention check failed: {e}")),
+    }
+
+    // 采集依赖：解析器（含自身 PID 与排除列表）、写缓冲、实时状态
+    let resolver = ProcessResolver::new(
+        default_process_rules(),
+        cfg.privacy.exclude_processes.clone(),
+    )
+    .with_self_pid(std::process::id());
+    let writer = StorageWriter::new(store, cfg.writer_config());
+    let live = LiveHandle::new();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+    let timing = cfg.timing_config();
+
+    let init = CollectorInit {
+        writer,
+        cfg: cfg.clone(),
+        live: live.clone(),
+        cmd_rx,
+        log_path: log_path.clone(),
+        recovery_notice,
+        offset_sec,
+        process_started_at,
+        metrics_trace: std::env::var_os("APPTIME_METRICS_TRACE").is_some(),
+    };
+    let media_whitelist = default_media_whitelist();
+    let idle_threshold_ms = timing.idle_threshold_ms;
+    let media_exempt_idle = timing.media_exempt_idle;
+    let collector_thread = std::thread::Builder::new()
+        .name("apptime-collector".to_string())
+        .spawn(move || {
+            collector_loop(
+                init,
+                resolver,
+                media_whitelist,
+                idle_threshold_ms,
+                media_exempt_idle,
+            );
+        });
+
+    // UI（主线程）
+    let ui_flags = UiFlags {
+        no_widget: args.no_widget,
+        widget_fallback: args.widget_fallback,
+        autostart: args.autostart,
+        smoke_exit_ms: args.smoke_exit_ms,
+    };
+    let app = ui::App::new(
+        cfg,
+        paths.clone(),
+        live,
+        cmd_tx.clone(),
+        ui_flags,
+        first_run,
+    );
+    log_line(
+        &log_path,
+        &format!(
+            "main init done elapsed_ms={}",
+            process_started_at.elapsed().as_millis()
+        ),
+    );
+    let ui_code = ui::run(Box::new(app));
+
+    // 通知采集线程正常退出（结束当前片段 + flush + end_run）并等待其完成
+    let _ = cmd_tx.send(Command::Shutdown);
+    drop(cmd_tx);
+    if let Ok(handle) = collector_thread {
+        if handle.join().is_err() {
+            log_line(&log_path, "collector thread panicked");
+        }
+    }
+    log_line(&log_path, &format!("exit cleanly code={ui_code}"));
+    if !mutex.is_null() {
+        unsafe {
+            ui::win32::CloseHandle(mutex);
+        }
+    }
+    ui_code
+}
+
+fn collector_loop(
+    init: CollectorInit,
+    resolver: ProcessResolver,
+    media_whitelist: Vec<String>,
+    idle_threshold_ms: i64,
+    media_exempt_idle: bool,
+) {
+    let CollectorInit {
+        writer,
+        cfg,
+        live,
+        cmd_rx,
+        log_path,
+        recovery_notice,
+        offset_sec,
+        process_started_at,
+        metrics_trace,
+    } = init;
+    let tracker_resolver = resolver;
+
+    let mut collector = WindowsCollector::new(
+        tracker_resolver.clone(),
+        media_whitelist,
+        idle_threshold_ms,
+        media_exempt_idle,
+    );
+    let mut metrics_sampler = ProcessMetricsSampler::with_default_buffer();
+
+    let mut tracker = match TrackerCore::new(
+        writer,
+        tracker_resolver.clone(),
+        cfg.timing_config(),
+        offset_sec,
+        now_unix_sec(),
+        live.clone(),
+        recovery_notice,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            log_line(&log_path, &format!("fatal: init tracker failed: {e}"));
+            return;
+        }
+    };
+
+    let sample_ms = cfg.general.sample_interval_ms;
+    let mut interval = Duration::from_millis(sample_ms);
+    let mut metrics_every = (cfg.metrics.interval_ms / sample_ms).max(1);
+    // 启动即发布一帧（当前为空状态），UI 不必等首秒
+    tracker.publish_live(collector.now_mono(), now_wall_ms());
+    log_line(
+        &log_path,
+        &format!(
+            "collector started sample_ms={} metrics_every_ticks={} media_available={:?} metrics_buffer_bytes={} startup_ms={}",
+            sample_ms,
+            metrics_every,
+            collector.media_availability(),
+            metrics_sampler.capacity(),
+            process_started_at.elapsed().as_millis()
+        ),
+    );
+
+    let mut tick_no: u64 = 0;
+    let mut next_tick = Instant::now() + interval;
+    let mut shutdown_done = false;
+
+    loop {
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        match cmd_rx.recv_timeout(wait) {
+            Ok(cmd) => match cmd {
+                Command::ReloadConfig(new_cfg) => {
+                    if let Err(e) = tracker.apply_config(&new_cfg) {
+                        log_line(&log_path, &format!("collector apply config failed: {e}"));
+                    }
+                    let new_timing = new_cfg.timing_config();
+                    collector.apply_config(
+                        &new_cfg.privacy.exclude_processes,
+                        new_timing.idle_threshold_ms,
+                        new_timing.media_exempt_idle,
+                    );
+                    let new_sample_ms = new_cfg.general.sample_interval_ms;
+                    interval = Duration::from_millis(new_sample_ms);
+                    metrics_every = (new_cfg.metrics.interval_ms / new_sample_ms).max(1);
+                    next_tick = Instant::now() + interval;
+                    log_line(
+                            &log_path,
+                            &format!(
+                                "collector config applied sample_ms={} idle_ms={} metrics_every_ticks={} media_exempt={} media_available={:?} excluded=[{}]",
+                                new_sample_ms,
+                                new_timing.idle_threshold_ms,
+                                metrics_every,
+                                new_timing.media_exempt_idle,
+                                collector.media_availability(),
+                                new_cfg.privacy.exclude_processes.join(",")
+                            ),
+                        );
+                    continue;
+                }
+                other => {
+                    let done = handle_command(other, &mut tracker, &collector, &live, &log_path);
+                    if done {
+                        shutdown_done = true;
+                        break;
+                    }
+                    continue;
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                break;
+            }
+        }
+
+        // 1) 采样 + 状态机 + 写缓冲
+        let sample = collector.poll();
+        if let Err(e) = tracker.observe(&sample) {
+            log_line(&log_path, &format!("observe/store error: {e}"));
+        }
+
+        // 2) 每 2s 刷新全量进程指标（CPU/内存/分组/PID 明细）
+        if tick_no.is_multiple_of(metrics_every) {
+            match metrics_sampler.sample() {
+                Ok(snap) => {
+                    if metrics_trace {
+                        log_line(
+                            &log_path,
+                            &format!(
+                                "metrics snapshot_ms={:.3} processes={} buffer_bytes={}",
+                                snap.sample_ms,
+                                snap.process_count,
+                                metrics_sampler.capacity()
+                            ),
+                        );
+                    }
+                    let metrics: Vec<ProcessMetricInput> = snap
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.pid != 0)
+                        .map(|(i, e)| {
+                            let cpu_pct = snap.cpu.per_entry.get(i).copied().unwrap_or(0.0);
+                            let mem_bytes = if e.ws_private > 0 {
+                                e.ws_private as u64
+                            } else {
+                                e.working_set
+                            };
+                            ProcessMetricInput {
+                                pid: e.pid,
+                                name: e.name.clone(),
+                                cpu_pct,
+                                mem_bytes,
+                            }
+                        })
+                        .collect();
+                    let visible = visible_process_ids();
+                    let (fg_pid, fg_name) = match &sample.foreground {
+                        Foreground::Process { pid, name } => (Some(*pid), Some(name.clone())),
+                        _ => (None, None),
+                    };
+                    let rows = tracker.merge_rows(&metrics, &visible, fg_pid, fg_name.as_deref());
+                    tracker.set_metrics_rows(
+                        rows,
+                        snap.sample_ms,
+                        snap.process_count,
+                        now_wall_ms(),
+                    );
+                }
+                Err(e) => {
+                    if tick_no.is_multiple_of(metrics_every * 30) {
+                        log_line(&log_path, &format!("process metrics sample failed: {e}"));
+                    }
+                }
+            }
+        }
+
+        // 3) 发布实时状态
+        tracker.publish_live(collector.now_mono(), now_wall_ms());
+
+        tick_no = tick_no.wrapping_add(1);
+        next_tick += interval;
+        let now = Instant::now();
+        if next_tick <= now {
+            // 系统睡眠/卡顿后不追赶积压 tick，直接对齐到下一个周期
+            next_tick = now + interval;
+        }
+    }
+
+    if !shutdown_done {
+        if let Err(e) = tracker.shutdown(collector.now_mono()) {
+            log_line(&log_path, &format!("collector shutdown error: {e}"));
+        }
+    }
+    log_line(
+        &log_path,
+        &format!(
+            "collector stopped ticks={} today_day={} today_total_s={} pending_segments={}",
+            tick_no,
+            tracker.today_day(),
+            tracker.today_total_s(),
+            tracker.pending_segments()
+        ),
+    );
+}
+
+fn handle_command(
+    cmd: Command,
+    tracker: &mut TrackerCore,
+    collector: &WindowsCollector,
+    live: &LiveHandle,
+    log_path: &std::path::Path,
+) -> bool {
+    match cmd {
+        Command::Pause => {
+            if let Err(e) = tracker.pause(collector.now_mono()) {
+                log_line(log_path, &format!("pause error: {e}"));
+            }
+            let _ = tracker.publish_live(collector.now_mono(), now_wall_ms());
+            log_line(log_path, "paused recording by user");
+            let _ = live;
+            false
+        }
+        Command::Resume => {
+            tracker.resume();
+            let _ = tracker.publish_live(collector.now_mono(), now_wall_ms());
+            log_line(log_path, "resumed recording by user");
+            false
+        }
+        Command::Shutdown => {
+            if let Err(e) = tracker.shutdown(collector.now_mono()) {
+                log_line(log_path, &format!("shutdown error: {e}"));
+            }
+            true
+        }
+        Command::ExportCsv { dir, reply } => {
+            let res = tracker.export_csv(&dir);
+            if let Ok(r) = &res {
+                log_line(
+                    log_path,
+                    &format!(
+                        "exported csv summary_rows={} detail_rows={} dir={}",
+                        r.summary_rows,
+                        r.detail_rows,
+                        dir.display()
+                    ),
+                );
+            } else if let Err(e) = &res {
+                log_line(log_path, &format!("export csv failed: {e}"));
+            }
+            let _ = reply.send(res);
+            false
+        }
+        Command::ReloadConfig(_) => false,
+        Command::ClearAll { reply } => {
+            let res = tracker
+                .clear_all(collector.now_mono(), now_unix_sec())
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                log_line(log_path, "cleared all data");
+            } else if let Err(e) = &res {
+                log_line(log_path, &format!("clear all failed: {e}"));
+            }
+            let _ = reply.send(res);
+            let _ = tracker.publish_live(collector.now_mono(), now_wall_ms());
+            false
+        }
+    }
+}

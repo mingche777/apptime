@@ -1,0 +1,220 @@
+# 进程分组 / 友好名 / 系统进程白名单 / UWP 宿主规则（对齐任务管理器"进程"页）
+#
+# 说明：
+# - 键（进程映像名）不区分大小写，加载时统一转小写。
+# - [apps] 为"应用"分组与任务管理器同款显示名/分组名；不在表中的进程若拥有可见顶层窗口，也归入"应用"，
+#   显示名与分组名回退为进程映像名。
+# - [windows_processes] 为无前台窗口时归入"Windows 进程"的进程名（含 System / Registry / Memory Compression /
+#   System Idle Process 等无扩展名伪进程）。
+# - [background_processes] 为可选的显式"后台进程"白名单；其余既非应用又不在 Windows 白名单的进程默认归入"后台进程"。
+# - [uwp].hosts 为 UWP 宿主进程（前台窗口经子窗口 Windows.UI.Core.CoreWindow 映射到真实进程；
+#   宿主没有自己的可见窗口时不在进程列表中单独成行）。
+# - 本文件只保存进程名与展示规则，不保存窗口标题/网址/完整路径。
+
+[apps."chrome.exe"]
+display_name = "Google Chrome"
+group_label = "Google Chrome"
+
+[apps."msedge.exe"]
+display_name = "Microsoft Edge"
+group_label = "Microsoft Edge"
+
+[apps."firefox.exe"]
+display_name = "Mozilla Firefox"
+group_label = "Mozilla Firefox"
+
+[apps."brave.exe"]
+display_name = "Brave"
+group_label = "Brave"
+
+[apps."opera.exe"]
+display_name = "Opera"
+group_label = "Opera"
+
+[apps."Code.exe"]
+display_name = "Visual Studio Code"
+group_label = "Visual Studio Code"
+
+[apps."explorer.exe"]
+display_name = "Windows 资源管理器"
+group_label = "Windows 资源管理器"
+
+[apps."Taskmgr.exe"]
+display_name = "任务管理器"
+group_label = "任务管理器"
+
+[apps."notepad.exe"]
+display_name = "记事本"
+group_label = "记事本"
+
+[apps."notepad++.exe"]
+display_name = "Notepad++"
+group_label = "Notepad++"
+
+[apps."SystemSettings.exe"]
+display_name = "设置"
+group_label = "设置"
+
+[apps."windowsterminal.exe"]
+display_name = "Windows 终端"
+group_label = "Windows 终端"
+
+[apps."cmd.exe"]
+display_name = "命令提示符"
+group_label = "命令提示符"
+
+[apps."powershell.exe"]
+display_name = "Windows PowerShell"
+group_label = "Windows PowerShell"
+
+[apps."pwsh.exe"]
+display_name = "PowerShell"
+group_label = "PowerShell"
+
+[apps."python.exe"]
+display_name = "Python"
+group_label = "Python"
+
+[apps."pythonw.exe"]
+display_name = "Python"
+group_label = "Python"
+
+[apps."WeChat.exe"]
+display_name = "微信"
+group_label = "微信"
+
+[apps."Weixin.exe"]
+display_name = "微信"
+group_label = "微信"
+
+[apps."QQ.exe"]
+display_name = "QQ"
+group_label = "QQ"
+
+[apps."DingTalk.exe"]
+display_name = "钉钉"
+group_label = "钉钉"
+
+[apps."Feishu.exe"]
+display_name = "飞书"
+group_label = "飞书"
+
+[apps."Lark.exe"]
+display_name = "飞书"
+group_label = "飞书"
+
+[apps."wps.exe"]
+display_name = "WPS Office"
+group_label = "WPS Office"
+
+[apps."WINWORD.EXE"]
+display_name = "Microsoft Word"
+group_label = "Microsoft Word"
+
+[apps."EXCEL.EXE"]
+display_name = "Microsoft Excel"
+group_label = "Microsoft Excel"
+
+[apps."POWERPNT.EXE"]
+display_name = "Microsoft PowerPoint"
+group_label = "Microsoft PowerPoint"
+
+[apps."steam.exe"]
+display_name = "Steam"
+group_label = "Steam"
+
+[apps."spotify.exe"]
+display_name = "Spotify"
+group_label = "Spotify"
+
+[apps."cloudmusic.exe"]
+display_name = "网易云音乐"
+group_label = "网易云音乐"
+
+[apps."QQMusic.exe"]
+display_name = "QQ音乐"
+group_label = "QQ音乐"
+
+[apps."vlc.exe"]
+display_name = "VLC media player"
+group_label = "VLC media player"
+
+[apps."PotPlayerMini64.exe"]
+display_name = "PotPlayer"
+group_label = "PotPlayer"
+
+[apps."vmware.exe"]
+display_name = "VMware Workstation"
+group_label = "VMware Workstation"
+
+[apps."VirtualBoxVM.exe"]
+display_name = "VirtualBox VM"
+group_label = "VirtualBox VM"
+
+[apps."mstsc.exe"]
+display_name = "远程桌面连接"
+group_label = "远程桌面连接"
+
+[windows_processes]
+names = [
+  "system",
+  "system idle process",
+  "registry",
+  "memory compression",
+  "smss.exe",
+  "csrss.exe",
+  "wininit.exe",
+  "services.exe",
+  "lsass.exe",
+  "winlogon.exe",
+  "fontdrvhost.exe",
+  "dwm.exe",
+  "svchost.exe",
+  "spoolsv.exe",
+  "wudfhost.exe",
+  "sihost.exe",
+  "ctfmon.exe",
+  "taskhostw.exe",
+  "searchindexer.exe",
+  "searchprotocolhost.exe",
+  "searchfilterhost.exe",
+  "dllhost.exe",
+  "conhost.exe",
+  "runtimebroker.exe",
+  "shellexperiencehost.exe",
+  "startmenuexperiencehost.exe",
+  "searchhost.exe",
+  "textinputhost.exe",
+  "applicationframehost.exe",
+  "lockapp.exe",
+  "logonui.exe",
+  "smartscreen.exe",
+  "securityhealthservice.exe",
+  "securityhealthsystray.exe",
+  "msmpeng.exe",
+  "nissrv.exe",
+  "lsaiso.exe",
+  "mssecfirewall.exe",
+  "wmiprvse.exe",
+  "useroobebroker.exe",
+  "backgroundtaskhost.exe",
+  "mpdefendercoreservice.exe",
+  "widgetservice.exe",
+  "widgets.exe",
+  "phoneexperiencehost.exe",
+  "crossdeviceservice.exe",
+  "audiodg.exe",
+  "dashost.exe",
+  "wlanext.exe",
+  "tiworker.exe",
+  "trustedinstaller.exe",
+  "wuauclt.exe",
+  "usocoreworker.exe",
+  "compattelrunner.exe",
+]
+
+[background_processes]
+names = []
+
+[uwp]
+hosts = ["applicationframehost.exe"]

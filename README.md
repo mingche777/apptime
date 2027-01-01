@@ -1,0 +1,237 @@
+# AppTimeTracker
+
+Windows 专属、常驻后台的**按进程口径应用使用时间统计工具**：托盘 + 主面板（进程列表）+ 桌面小组件三入口，极低资源占用、开机自启可关闭、**数据只存本机、默认不联网**、MIT / Apache-2.0 双许可开源。
+
+> 当前版本：**v1.0.0**　平台：Windows 10 / 11（x64）　交付形态：NSIS 按用户安装包（免管理员、无 UAC）
+
+---
+
+## 功能概览
+
+- **统计口径对齐任务管理器**：逐进程计时，键为进程映像名（如 `chrome.exe`），同名多 PID 归并；前台窗口所属进程才产生使用时间；自身不计时。浏览器只按浏览器进程整体计时，**不记录网址/域名/页面标题**。
+- **主面板 = 进程列表**：每行显示进程图标、名称/分组、今日使用时长、CPU、内存；按「应用 / 后台进程 / Windows 进程」分组，可折叠、排序、搜索、展开同名 PID 明细；双击或右键可跳转任务管理器定位（置前 + 剪贴板 + 提示，UIA 可访问时自动选中）。
+- **桌面常驻小组件**：默认显示在桌面（优先嵌入桌面层，失败自动降级为置顶浮窗），展示当前前台进程、本次/今日时长、今日总时长与 Top N 进程；可拖动、调透明度、隐藏，位置持久化。
+- **托盘常驻**：当前前台进程与时长提示；暂停/继续记录、打开面板、隐藏小组件、退出（保留自启）/ 退出并关闭自启。
+- **计时规则**：1 秒采样；60 秒无键鼠输入判定空闲（可调）；**系统有媒体播放（含后台音乐）时不算空闲**（可关闭）；锁屏/休眠/暂停期间不计时；异常间隔不把睡眠时间误记到进程上；跨日按本地日切分。
+- **本地存储与导出**：SQLite（WAL）+ 日汇总；崩溃/强杀后最多丢 1 个 flush 周期；每月自动清理一次最早一天的明细（保留日汇总）；CSV 导出（汇总/明细）；一键清空。
+- **可配置**：`config.toml` 全量热更新（采样周期、空闲阈值、指标周期、排除进程、小组件透明度/TopN/位置、自动清理、媒体豁免等）；设置页提供界面化开关与排除进程编辑。
+- **开机自启与可关闭性**：HKCU `Run` 键 + `StartupApproved\Run` 系统禁用状态双向同步；`--autostart` 静默启动（不弹窗、不弹首次引导、仅托盘 + 小组件并立即采集）；单实例；`asInvoker` 不请求管理员权限，无服务、无驱动、不注入其它进程。
+
+## 截图
+
+| 主面板（进程列表） | 桌面小组件（`--autostart` 静默启动后） |
+|---|---|
+| ![主面板](docs/screenshots/main-panel.png) | ![桌面小组件](docs/screenshots/desktop-widget.png) |
+
+首次运行隐私说明页：
+
+![首次运行隐私说明](docs/screenshots/first-run.png)
+
+## 数据边界（记什么 / 不记什么）
+
+> 这是本项目的核心承诺：**数据只存本机、默认零网络请求、不采集内容**。源码公开便于独立审计；欢迎安全社区审查。
+
+| 数据 | 是否采集 | 是否落盘 | 说明 |
+|---|---|---|---|
+| 进程名（映像名，如 `chrome.exe`） | 是 | 是 | 统计主键；同名进程归并 |
+| 进程分组 / 显示名（任务管理器口径） | 是 | 是 | 应用分组、后台进程、Windows 进程 |
+| 完整可执行路径 | 是（仅前台 PID，内存中） | **默认否** | 仅用于图标提取与任务管理器定位；只有用户显式开启 `privacy.store_process_path` 才写入 `process.image_path` |
+| 进程 CPU / 内存（每 PID 当前值与同名合计） | 是（进程快照） | 否 | 仅用于实时进程列表展示，不写历史库、不写日志 |
+| 进程 PID / 窗口句柄 | 是 | 否 | 仅内存 |
+| 窗口标题 / 网址 / 页面内容 | **否** | **否** | 代码中不调用 `GetWindowTextW` 等读取标题的 API；不读 URL/域名；无浏览器扩展、无站点级统计 |
+| 浏览器使用时长 | 是 | 是 | 仅计入浏览器进程（`chrome.exe` / `msedge.exe` / `firefox.exe` 等）的秒数 |
+| 系统媒体播放状态（是否有媒体在播） | 是（仅空闲边界/空闲态低频按需查询） | 否 | 通过 GSMTC + WASAPI 判断布尔值，不读取媒体内容、文件名、进度；锁屏/休眠不豁免 |
+| 键盘输入内容 / 按键、鼠标轨迹 | **否** | **否** | 仅用 `GetLastInputInfo` 的最后输入时间判断空闲 |
+| 截屏 / 录屏 / 剪贴板 / 文件路径与文档名 | **否** | **否** | 明确不做（跳转任务管理器时仅在用户操作后把进程名写入剪贴板） |
+| 网络访问 | **无** | — | 无任何网络请求代码、无遥测/崩溃上报；`[update].check_on_start` 默认 `false` |
+| 崩溃上报 | 否 | — | 仅本地日志（5 MB × 3 轮转），用户可自行导出 |
+
+**本地数据位置**（默认）：`%LOCALAPPDATA%\AppTimeTracker\`
+
+| 文件 / 目录 | 内容 |
+|---|---|
+| `data.db`（含 `-wal` / `-shm`） | SQLite：`process`、`usage_session`（时间段明细）、`daily_process_stat`（日汇总）与少量 `meta`（如 schema 版本、安装 ID、清理月份） |
+| `config.toml` | 用户配置（可手动编辑并热生效） |
+| `logs\apptime.log`（及 `.1`..`.3`） | 本地运行日志（不含窗口标题、不含 CPU/内存指标） |
+| `exports\` | 用户主动导出的 CSV |
+
+- 首次运行必须阅读并确认隐私说明页后才开始计时；`--autostart` 静默启动（登录自启）除外。
+- 权限最小化：主程序 manifest 为 `asInvoker`、安装包 `RequestExecutionLevel user`；安装到 `%LOCALAPPDATA%\Programs\AppTimeTracker`，不写 `Program Files`、不写 `HKLM`；无系统服务、无驱动。
+- 卸载时**必须询问**是否删除用户数据；静默卸载默认保留、删除必须显式传 `/DELETEUSERDATA`。
+
+## 安装
+
+### 下载与校验
+
+发布产物：`AppTimeTracker-Setup-1.0.0.exe` 与 `SHA256SUMS.txt`（同目录）。
+
+```powershell
+# 校验 SHA-256（应与 SHA256SUMS.txt / 发布说明一致）
+Get-FileHash .\AppTimeTracker-Setup-1.0.0.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+> 未配置代码签名证书时，Windows SmartScreen 可能提示“未知发布者”；请以 SHA-256 校验值为准。代码签名是可选发布步骤（见「构建 → 可选代码签名」），仓库不包含任何证书或密码。
+
+### 交互安装
+
+双击 `AppTimeTracker-Setup-1.0.0.exe`：
+
+1. 选择安装目录（默认 `%LOCALAPPDATA%\Programs\AppTimeTracker`，按用户安装、**不需要管理员权限、不弹 UAC**）；
+2. 组件页：
+   - **AppTimeTracker 主程序（必需）**：`apptime.exe`、`apptime-cli.exe`、许可证、README 与卸载程序；同时创建开始菜单文件夹 `AppTimeTracker`（主程序快捷方式 + “卸载 AppTimeTracker”快捷方式）并写入当前用户的卸载项；
+   - **随 Windows 启动（推荐）**：交互安装**默认勾选**，写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AppTimeTracker = "<安装目录>\apptime.exe" --autostart`，并清除可能残留的 `StartupApproved` 禁用标记；
+   - **创建桌面快捷方式**：默认不勾选；
+3. 安装完成页可勾选「立即运行 AppTimeTracker」（首次正常运行会显示隐私说明页）。
+
+安装器同时写入 `HKCU\Software\AppTimeTracker\StartOnLogin`（DWORD 1/0，作为待应用的首选项）：程序每次启动时若检测到该值，会先把它应用到 `config.toml` 的 `general.start_on_login` 并**消费（删除）该值**，随后按 `config.toml` 与 Run 键对账保持一致。这样安装/升级时的勾选（含取消勾选、重装）不会被旧配置覆盖，也不会影响安装后在设置页里的手动开关；卸载时删除整个 `HKCU\Software\AppTimeTracker` 键。
+
+### 静默安装（脚本批量部署）
+
+```powershell
+# 静默安装，不启用自启（静默模式默认不勾选自启）
+.\AppTimeTracker-Setup-1.0.0.exe /S
+
+# 静默安装并启用开机自启
+.\AppTimeTracker-Setup-1.0.0.exe /S /AUTOSTART
+
+# 静默安装到自定义目录 + 自启 + 桌面快捷方式 + 安装后运行
+.\AppTimeTracker-Setup-1.0.0.exe /S /AUTOSTART /DESKTOPSHORTCUT /D=D:\Tools\AppTimeTracker
+```
+
+| 参数 | 适用 | 说明 |
+|---|---|---|
+| `/S` | 安装 / 卸载 | 静默模式（无界面）。安装模式下自启默认**不启用**；卸载模式下默认**保留**用户数据 |
+| `/D=<目录>` | 安装 | NSIS 原生参数：自定义安装目录，**必须放在命令行最后且路径不加引号** |
+| `/AUTOSTART` | 安装 | 静默安装时启用“随 Windows 启动”（交互安装本就默认勾选） |
+| `/NOAUTOSTART` | 安装 | 强制不启用自启（交互/静默均生效），并清理已有的 Run/StartupApproved 项 |
+| `/DESKTOPSHORTCUT` | 安装 | 创建桌面快捷方式（静默模式默认不创建） |
+| `/RUN` | 安装 | 静默安装完成后启动程序（首次运行会显示隐私说明页） |
+| `/DELETEUSERDATA` | 卸载 | 静默卸载时一并删除 `%LOCALAPPDATA%\AppTimeTracker` |
+| `/KEEPDATA` | 卸载 | 显式保留用户数据（默认行为） |
+
+### 升级
+
+直接运行新版安装包覆盖安装即可：
+
+- 保留 `%LOCALAPPDATA%\AppTimeTracker` 下的全部用户数据与配置（升级不触碰该目录）；
+- 若旧版本正在运行：交互安装会提示并**自动正常退出旧进程**（`WM_CLOSE` → 采集线程结束当前片段、flush 数据后退出；超时才强制结束，异常退出恢复兜底最多丢 1 个 flush 周期），再替换程序文件；静默安装自动完成同样流程；
+- 安装目录默认沿用上次的 `InstallLocation`（读取卸载注册表项），卸载项版本号与文件一并更新。
+
+### 卸载
+
+入口：Windows「设置 → 应用 → 已安装的应用 → AppTimeTracker → 卸载」，或开始菜单 `AppTimeTracker` 文件夹中的「卸载 AppTimeTracker」。
+
+卸载流程：
+
+1. 若程序正在运行，先提示并正常关闭（静默卸载自动关闭）；
+2. 删除 `HKCU\...\Run\AppTimeTracker` 与 `StartupApproved\Run\AppTimeTracker`；
+3. 删除 `HKCU\Software\AppTimeTracker` 安装器偏好键；
+4. 删除开始菜单快捷方式与文件夹、桌面快捷方式（若曾创建）；
+5. 删除 `HKCU\...\Uninstall\AppTimeTracker` 卸载项；
+6. 删除安装目录内的已知程序文件与 `uninstall.exe`，并移除空的安装目录（不递归删除自定义目录中不属于本程序的其它文件）；
+7. **最后询问是否同时删除用户数据**（`%LOCALAPPDATA%\AppTimeTracker`，含数据库、配置、日志、导出）：
+   - 选择「是」：彻底删除该目录；
+   - 选择「否」：保留数据，重新安装后可继续使用历史记录。
+
+静默卸载：`uninstall.exe /S` 默认保留用户数据（不静默删除）；需要连数据一起删除时使用 `uninstall.exe /S /DELETEUSERDATA`。
+
+## 构建
+
+环境要求：
+
+- Windows 10 / 11 x64；
+- Rust stable（MSVC 工具链，开发环境 Rust 1.101）+ Visual Studio Build Tools 与 Windows SDK（`rc.exe` 用于嵌入图标/版本信息/manifest，未找到时构建脚本仅警告并跳过资源）；
+- NSIS 3.x（开发与 CI 使用 3.13；`winget install NSIS.NSIS` 或 `choco install nsis`）。
+
+```powershell
+cd apptime
+
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+
+# 生成 NSIS 按用户安装包 + SHA-256（dist\AppTimeTracker-Setup-<version>.exe、dist\SHA256SUMS.txt）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+# 指定 makensis 位置：... -File scripts\build_installer.ps1 -Makensis "C:\Program Files (x86)\NSIS\makensis.exe"
+```
+
+构建脚本默认从 `Cargo.toml` 读取版本号（例如 `1.0.0` → 文件名 `AppTimeTracker-Setup-1.0.0.exe`、数值版本 `1.0.0.0`），可用 `-Version` 覆盖；脚本会校验可执行文件 ≤ 10 MB、安装包 ≤ 15 MB，并写出 `SHA256SUMS.txt`。
+
+### 可选代码签名（默认留空）
+
+仓库不包含证书；未配置时构建**未签名**安装包并在输出中注明 `Code signing not configured (optional, left empty)`。配置后脚本会先签 `apptime.exe` / `apptime-cli.exe`，打包后再签安装包（SHA-256 + RFC3161 时间戳）：
+
+```powershell
+# 本地
+powershell -File scripts\build_installer.ps1 -SignPfx .\cert.pfx -SignPassword '<password>'
+# 或环境变量 APPTIME_SIGN_PFX / APPTIME_SIGN_PFX_PASSWORD
+```
+
+CI 中对应仓库 Secrets `SIGN_PFX_BASE64`（PFX 文件的 Base64）与 `SIGN_PFX_PASSWORD`；未配置这两个 secret 时自动构建未签名安装包。
+
+### CI
+
+`.github/workflows/ci.yml`（GitHub Actions `windows-latest`）在 push / PR / tag / 手动触发时执行：
+
+1. `cargo fmt --check`
+2. `cargo clippy --all-targets --locked -- -D warnings`
+3. `cargo test --locked`
+4. `cargo build --release --locked`
+5. `choco install nsis -y` 后运行 `scripts/build_installer.ps1`（生成安装包与 `SHA256SUMS.txt`，如配置了签名 secret 则自动签名）
+6. 上传 `AppTimeTracker-Setup-*.exe` 与 `SHA256SUMS.txt` 为构建 artifact（保留 14 天）
+
+## 项目结构
+
+```
+apptime/
+├── Cargo.toml / Cargo.lock
+├── build.rs                    # 嵌入图标、版本信息资源与 asInvoker manifest（rc.exe）
+├── assets/
+│   ├── apptime.ico             # 应用/安装包图标（多尺寸 32bpp，由 scripts/gen_icon.ps1 生成）
+│   ├── apptime.manifest        # asInvoker + 系统 DPI 感知
+│   └── rules/                  # 进程分组规则、媒体应用白名单
+├── src/
+│   ├── main.rs                 # GUI 主程序：托盘 + 主面板 + 桌面小组件 + 采集接线
+│   ├── bin/apptime-cli.rs      # 命令行：存储校验/导入/查询/导出/清理/恢复
+│   ├── autostart.rs            # HKCU Run / StartupApproved 读写、对账、安装器偏好读取
+│   ├── config.rs               # 数据目录与 config.toml（默认值/校验/差异）
+│   ├── domain/                 # 平台无关：计时状态机、进程解析/分组/归并、媒体纯逻辑
+│   ├── platform/windows/       # Win32 采集：前台窗口、空闲、媒体(GSMTC/WASAPI)、进程快照、跳转任务管理器
+│   ├── storage/                # SQLite schema/迁移、批量写缓冲、恢复、日汇总、月度清理
+│   ├── export.rs / live.rs / runtime.rs
+│   └── ui/                     # Win32/GDI 自绘：托盘、主面板、历史、设置、首次隐私页、小组件、图标异步加载
+├── installer/apptime.nsi       # NSIS 按用户安装包脚本（含卸载与数据保留询问）
+├── scripts/build_installer.ps1 # 打包 + 体积校验 + 可选签名 + SHA-256
+├── scripts/gen_icon.ps1        # 重新生成 assets/apptime.ico
+├── tests/                      # 单元/集成测试（状态机、存储、恢复、保留、CLI、导出、解析等）
+├── docs/screenshots/           # README 截图
+├── .github/workflows/ci.yml    # CI：fmt / clippy / test / release / NSIS / 校验和 / artifact
+├── LICENSE-MIT / LICENSE-APACHE
+├── THIRD_PARTY_LICENSES.md     # 依赖与许可证清单（由 cargo metadata 生成）
+├── CONTRIBUTING.md / CHANGELOG.md / README.md
+```
+
+## 已知限制
+
+- **CPU 占用**：默认配置（桌面小组件开启）稳态 CPU 均值约 **0.77%**（5 s 窗口 P95 约 1.54%），高于方案 6.1 设定的 0.5% / 1.0% 目标；无小组件时均值约 0.46%。RSS（约 8.8 MB）、私有工作集、句柄数、进程快照耗时（P95 约 9.2 ms）均达标。该项已作为已知问题记录，不影响功能与正确性。
+- 仅支持 Windows 10 / 11 x64；不提供 macOS / Linux，也不提供便携版（仅安装包交付）。
+- 不做浏览器站点/页面级统计，不做应用分类/效率评分，不做云同步/账号/多设备聚合，不做员工监控。
+- 未签名安装包在 SmartScreen 下可能显示“未知发布者”；请核对 SHA-256。
+- 跳转任务管理器在管理员权限的任务管理器上仅执行基线（置前 + 复制进程名 + 提示），不请求提权。
+
+## 贡献与安全审计
+
+- 贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)（包含必须遵守的隐私不变量：不读取窗口标题/URL/键盘内容/剪贴板/截屏，不新增网络请求，落库字段变更必须同步 README 数据边界）。
+- 依赖与许可证见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+- 审计入口：`src/platform/windows/`（Win32 API 调用集中在 `ffi.rs`、`collector.rs`、`process.rs`、`process_metrics.rs`、`media.rs`、`taskmgr_jump.rs`）；`src/storage/migrations/001_init.sql`（落库字段）。
+
+## 许可证
+
+本项目采用 **MIT OR Apache-2.0** 双许可，使用者可任选其一：
+
+- [LICENSE-MIT](LICENSE-MIT)
+- [LICENSE-APACHE](LICENSE-APACHE)
+
+除非你明确另行声明，你向本项目提交的任何贡献（Pull Request / Patch）都将按上述双许可授权。
