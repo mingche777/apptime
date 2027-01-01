@@ -44,6 +44,7 @@ const TRAY_ICON_ID: u32 = 1;
 const CMD_TRAY_SHOW_PANEL: usize = 101;
 const CMD_TRAY_TOGGLE_PAUSE: usize = 102;
 const CMD_TRAY_TOGGLE_WIDGET: usize = 103;
+const CMD_TRAY_TOGGLE_WIDGET_LAYER: usize = 107;
 const CMD_TRAY_SETTINGS: usize = 104;
 const CMD_TRAY_EXIT: usize = 105;
 const CMD_TRAY_EXIT_DISABLE_AUTOSTART: usize = 106;
@@ -328,11 +329,12 @@ pub fn refresh_autostart_state(app: &mut App) {
 
 /// 配置热更新后同步 UI 侧派生状态（小组件开关/透明度/TopN、排序），并通知采集线程。
 fn apply_ui_config_change(ptr: *mut App, old: &Config) {
-    let (want_widget, has_widget) = {
+    let (want_widget, has_widget, layer_changed) = {
         let app = unsafe { &*ptr };
         (
             app.cfg.ui.widget_enabled && !app.flags.no_widget,
             app.widget.is_some(),
+            old.ui.widget_layer != app.cfg.ui.widget_layer,
         )
     };
     if want_widget && !has_widget {
@@ -340,7 +342,20 @@ fn apply_ui_config_change(ptr: *mut App, old: &Config) {
     } else if !want_widget && has_widget {
         widget::destroy_widget(ptr);
     } else if want_widget {
-        widget::apply_config(ptr);
+        if layer_changed {
+            let app = unsafe { &*ptr };
+            log_line(
+                &app.log_path,
+                &format!(
+                    "widget layer changed by config -> rebuild (widget_layer={})",
+                    app.cfg.ui.widget_layer
+                ),
+            );
+            widget::destroy_widget(ptr);
+            widget::create_widget(ptr);
+        } else {
+            widget::apply_config(ptr);
+        }
     }
     let app = unsafe { &mut *ptr };
     if old.ui.process_list_sort != app.cfg.ui.process_list_sort {
@@ -742,7 +757,7 @@ fn tray_remove_hwnd(controller: HWND) {
 
 fn show_tray_menu(ptr: *mut App) {
     // 1) 生成菜单项（读取快照后立即释放可变借用，避免 TrackPopupMenu 内部消息重入冲突）
-    let (items, controller, pt) = {
+    let (items, controller, pt, layer_topmost) = {
         let app = unsafe { &mut *ptr };
         let live = app.live.snapshot();
         let mut items: Vec<(usize, String, bool)> = Vec::new();
@@ -801,6 +816,21 @@ fn show_tray_menu(ptr: *mut App) {
             .to_string(),
             true,
         ));
+        let layer_topmost = if widget_visible {
+            app.widget_parent.is_none()
+        } else {
+            app.cfg.ui.widget_layer == "topmost"
+        };
+        items.push((
+            CMD_TRAY_TOGGLE_WIDGET_LAYER,
+            if layer_topmost {
+                "桌面小组件：沉到最下面（桌面层）"
+            } else {
+                "桌面小组件：总在最上面"
+            }
+            .to_string(),
+            true,
+        ));
         items.push((CMD_TRAY_SETTINGS, "设置…".to_string(), true));
         items.push((0, String::new(), false));
         items.push((CMD_TRAY_EXIT, "退出（保留开机自启）".to_string(), true));
@@ -814,7 +844,7 @@ fn show_tray_menu(ptr: *mut App) {
         unsafe {
             GetCursorPos(&mut pt);
         }
-        (items, app.controller, pt)
+        (items, app.controller, pt, layer_topmost)
     };
 
     let cmd = show_popup_menu(controller, &items, pt.x, pt.y);
@@ -825,6 +855,7 @@ fn show_tray_menu(ptr: *mut App) {
             toggle_pause(app);
         }
         CMD_TRAY_TOGGLE_WIDGET => toggle_widget(ptr),
+        CMD_TRAY_TOGGLE_WIDGET_LAYER => set_widget_layer(ptr, !layer_topmost),
         CMD_TRAY_SETTINGS => show_panel(ptr, Some(panel::PanelTab::Settings)),
         CMD_TRAY_EXIT => unsafe {
             PostQuitMessage(0);
@@ -870,12 +901,63 @@ pub fn toggle_widget(ptr: *mut App) {
     if currently_visible {
         widget::destroy_widget(ptr);
         let app = unsafe { &mut *ptr };
-        set_hint(app, "桌面小组件已隐藏", 2);
+        log_line(
+            &app.log_path,
+            "widget hidden (config ui.widget_enabled=false; 恢复入口：托盘菜单“显示桌面小组件”/设置页“显示桌面小组件”)",
+        );
+        set_hint(app, "桌面小组件已隐藏（托盘菜单或设置页可恢复显示）", 3);
     } else if enabled {
         widget::create_widget(ptr);
         let app = unsafe { &mut *ptr };
+        log_line(
+            &app.log_path,
+            "widget shown (config ui.widget_enabled=true)",
+        );
         set_hint(app, "桌面小组件已显示", 2);
     }
+}
+
+/// 切换桌面小组件层级：
+/// - topmost=true：总在所有程序最上面（置顶浮窗）；
+/// - topmost=false：沉到所有程序最下面（嵌入桌面层；若当前带 --widget-fallback 强制降级标记会一并解除）。
+/// 变更写入 config.toml（ui.widget_layer）并重建窗口以应用新层级，保留位置/尺寸/透明度。
+pub fn set_widget_layer(ptr: *mut App, topmost: bool) {
+    let target = if topmost { "topmost" } else { "bottom" };
+    let (had_widget, enabled) = {
+        let app = unsafe { &mut *ptr };
+        app.cfg.ui.widget_layer = target.to_string();
+        if !topmost {
+            app.flags.widget_fallback = false;
+        }
+        save_config_only(app);
+        (
+            app.widget.is_some(),
+            app.cfg.ui.widget_enabled && !app.flags.no_widget,
+        )
+    };
+    {
+        let app = unsafe { &*ptr };
+        log_line(
+            &app.log_path,
+            &format!("widget layer switched to {target} (ui.widget_layer={target})"),
+        );
+    }
+    if had_widget {
+        widget::destroy_widget(ptr);
+        if enabled {
+            widget::create_widget(ptr);
+        }
+    }
+    let app = unsafe { &mut *ptr };
+    set_hint(
+        app,
+        if topmost {
+            "小组件已设为总在最上面"
+        } else {
+            "小组件已沉到最下面（桌面层）"
+        },
+        2,
+    );
 }
 
 pub fn show_panel(ptr: *mut App, tab: Option<panel::PanelTab>) {
@@ -1008,6 +1090,8 @@ fn on_tick(ptr: *mut App) {
         invalidate_panel(app);
         invalidate_widget(app);
     }
+    // 嵌在桌面层时保持小组件位于桌面图标层（SHELLDLL_DefView）之上，鼠标消息才不会被桌面拦截
+    widget::ensure_desktop_z_order(app);
 
     // 7) 周期性收缩工作集（启动 4s 后首次，此后每 15s），把常驻 RSS 压到目标内
     if Instant::now() >= app.next_trim {

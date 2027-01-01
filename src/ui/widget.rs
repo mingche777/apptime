@@ -2,11 +2,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 //!
 //! - 无边框、无任务栏图标（`WS_EX_TOOLWINDOW`）、不抢焦点（`WS_EX_NOACTIVATE`）、不在 Alt+Tab；
-//! - 优先嵌入桌面层：`SetParent` 到承载壁纸的 `WorkerW`（`Progman` 兜底）；若嵌入失败（或强制降级），
-//!   自动退化为置顶浮窗（`WS_EX_TOPMOST`，可拖动），功能不缺失；
+//! - 两种形态，可在右键菜单/托盘菜单/设置页/`config.toml` 中自由切换（`ui.widget_layer`）：
+//!   - `"bottom"`（默认，沉到所有程序最下面）：作为承载桌面图标的宿主窗口（`Progman` 或含
+//!     `SHELLDLL_DefView` 的 `WorkerW`）的子窗口，并置于 `SHELLDLL_DefView` 之上，鼠标消息可达；
+//!     若嵌入失败自动降级为置顶浮窗；
+//!   - `"topmost"`（总在所有程序最上面）：置顶浮窗（`WS_EX_TOPMOST`）；
 //! - 内容：当前前台进程（显示名/进程名/分组）+ 本次/今日已用 + 今日总时长 + Top N 进程；
-//! - 交互：空白区拖动（位置保存到 config.toml）、右键菜单、双击进程/列表项跳转任务管理器、
-//!   双击空白打开主面板；状态显示 Active/Idle/媒体播放中/已暂停；每秒最多重绘一次。
+//! - 交互：空白区拖动（位置保存到 config.toml）、拖四边/四角缩放（尺寸保存到 config.toml）、
+//!   右键菜单（暂停/继续、打开主面板、任务管理器跳转、隐藏、置顶/置底切换、重置大小）、
+//!   双击进程/列表项跳转任务管理器、双击空白打开主面板；状态显示 Active/Idle/媒体播放中/已暂停；每秒最多重绘一次。
 
 use std::ffi::c_void;
 
@@ -17,6 +21,18 @@ use super::win32::*;
 use super::{trigger_jump, App};
 
 const WM_TRAY_UNUSED: u32 = 0;
+
+/// 缩放手柄命中边标志。
+const EDGE_LEFT: u8 = 1;
+const EDGE_RIGHT: u8 = 2;
+const EDGE_TOP: u8 = 4;
+const EDGE_BOTTOM: u8 = 8;
+
+/// 小组件尺寸约束（逻辑像素，经 DPI 缩放）。
+const WIDGET_MIN_W: i32 = 220;
+const WIDGET_MAX_W: i32 = 900;
+const WIDGET_MIN_H: i32 = 170;
+const WIDGET_MAX_H: i32 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
@@ -29,6 +45,14 @@ pub struct WidgetState {
     drag_grab_dx: i32,
     drag_grab_dy: i32,
     row_hits: Vec<(RECT, HitTarget)>,
+    /// 正在缩放时命中的边（0 表示未缩放）。
+    resizing: u8,
+    resize_start_w: i32,
+    resize_start_h: i32,
+    resize_start_x: i32,
+    resize_start_y: i32,
+    resize_cursor_x: i32,
+    resize_cursor_y: i32,
 }
 
 impl Default for WidgetState {
@@ -38,6 +62,13 @@ impl Default for WidgetState {
             drag_grab_dx: 0,
             drag_grab_dy: 0,
             row_hits: Vec::new(),
+            resizing: 0,
+            resize_start_w: 0,
+            resize_start_h: 0,
+            resize_start_x: 0,
+            resize_start_y: 0,
+            resize_cursor_x: 0,
+            resize_cursor_y: 0,
         }
     }
 }
@@ -51,7 +82,12 @@ fn class_name_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-/// 查找可承载桌面小组件的 WorkerW / Progman。
+/// 查找可承载桌面小组件的桌面宿主窗口（承载桌面图标的 Progman / WorkerW）。
+///
+/// 注意：不能把小组件挂到“壁纸层 WorkerW”（位于 SHELLDLL_DefView 之下且常带 WS_EX_TRANSPARENT）：
+/// 桌面图标列表控件 SHELLDLL_DefView/SysListView32 覆盖整个屏幕，会拦截所有鼠标消息，
+/// 导致拖动/双击/右键全部失效。这里返回直接包含 SHELLDLL_DefView 的宿主窗口，
+/// 并把小组件作为它的子窗口置于顶层（见 create_widget / position_widget 的 HWND_TOP）。
 fn find_desktop_parent(force_fallback: bool) -> Result<HWND, String> {
     if force_fallback {
         return Err("forced_by_flag".to_string());
@@ -61,13 +97,13 @@ fn find_desktop_parent(force_fallback: bool) -> Result<HWND, String> {
     if progman.is_null() {
         return Err("progman_not_found".to_string());
     }
-    // 请求 Progman 创建承载壁纸的 WorkerW（经典桌面小组件技巧；失败不致命）
+    // 请求 Progman 完成桌面层初始化（经典桌面小组件技巧；失败不致命）
     let mut result: usize = 0;
     unsafe {
         SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut result);
     }
 
-    // 找到拥有 SHELLDLL_DefView 的 WorkerW（图标宿主），其后的下一个 WorkerW 为壁纸层。
+    // 直接承载 SHELLDLL_DefView（桌面图标）的顶层窗口：Win11 常见为 Progman，经典结构为某个顶层 WorkerW
     struct Ctx {
         icon_host: Option<HWND>,
     }
@@ -90,38 +126,13 @@ fn find_desktop_parent(force_fallback: bool) -> Result<HWND, String> {
     unsafe {
         crate::platform::windows::ffi::EnumWindows(Some(cb), &mut ctx as *mut Ctx as isize);
     }
-    let worker_cls = wide("WorkerW");
     if let Some(host) = ctx.icon_host {
-        // 经典结构：图标宿主 WorkerW 之后的下一个顶层 WorkerW 为壁纸层
-        let next = unsafe {
-            FindWindowExW(
-                std::ptr::null_mut(),
-                host,
-                worker_cls.as_ptr(),
-                std::ptr::null(),
-            )
-        };
-        if !next.is_null() && next != host {
-            return Ok(next);
+        if unsafe { IsWindow(host) } != 0 {
+            return Ok(host);
         }
     }
-    // 新版 Windows（如 Win11 24H2）：壁纸层 WorkerW 是 Progman 的直接子窗口
-    let child_worker = unsafe {
-        FindWindowExW(
-            progman,
-            std::ptr::null_mut(),
-            worker_cls.as_ptr(),
-            std::ptr::null(),
-        )
-    };
-    if !child_worker.is_null() {
-        return Ok(child_worker);
-    }
     // 兜底：Progman 本身（在部分系统/壁纸设置下仍可承载）
-    if !progman.is_null() {
-        return Ok(progman);
-    }
-    Err("workerw_not_found".to_string())
+    Ok(progman)
 }
 
 /// 应用透明度：<255 使用分层透明；=255 移除分层样式（避免不必要的合成开销）。
@@ -146,7 +157,7 @@ fn apply_opacity(hwnd: HWND, opacity: u8) {
     }
 }
 
-fn widget_height(app: &App) -> i32 {
+fn default_widget_height(app: &App) -> i32 {
     let top_n = app.cfg.ui.widget_show_top_n.min(10) as i32;
     app.scale(24 + 60 + 1 + 38 + 1)
         + if top_n > 0 {
@@ -157,8 +168,42 @@ fn widget_height(app: &App) -> i32 {
         + app.scale(44)
 }
 
-fn widget_width(app: &App) -> i32 {
+fn default_widget_width(app: &App) -> i32 {
     app.scale(300)
+}
+
+fn widget_min_w(app: &App) -> i32 {
+    app.scale(WIDGET_MIN_W)
+}
+
+fn widget_max_w(app: &App) -> i32 {
+    app.scale(WIDGET_MAX_W).max(widget_min_w(app))
+}
+
+fn widget_min_h(app: &App) -> i32 {
+    app.scale(WIDGET_MIN_H)
+}
+
+fn widget_max_h(app: &App) -> i32 {
+    app.scale(WIDGET_MAX_H).max(widget_min_h(app))
+}
+
+/// 当前生效的小组件尺寸：优先使用 config.toml 持久化的自定义尺寸（widget_w/widget_h），
+/// 否则按 Top N 计算默认大小；统一夹取到最小/最大范围。
+fn widget_size(app: &App) -> (i32, i32) {
+    let w = app
+        .cfg
+        .ui
+        .widget_w
+        .unwrap_or_else(|| default_widget_width(app))
+        .clamp(widget_min_w(app), widget_max_w(app));
+    let h = app
+        .cfg
+        .ui
+        .widget_h
+        .unwrap_or_else(|| default_widget_height(app))
+        .clamp(widget_min_h(app), widget_max_h(app));
+    (w, h)
 }
 
 fn work_area() -> RECT {
@@ -183,6 +228,7 @@ fn position_widget(hwnd: HWND, screen_x: i32, screen_y: i32, w: i32, h: i32, par
             let mut pt = POINT { x: sx, y: sy };
             unsafe {
                 ScreenToClient(p, &mut pt);
+                // HWND_TOP：置于宿主窗口所有子窗口（含桌面图标层 SHELLDLL_DefView）之上，确保鼠标消息可达
                 SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -208,6 +254,77 @@ fn position_widget(hwnd: HWND, screen_x: i32, screen_y: i32, w: i32, h: i32, par
     }
 }
 
+/// 仅移动/缩放，不改变 Z 序（拖动与边框缩放过程中使用）。
+fn set_widget_rect(hwnd: HWND, screen_x: i32, screen_y: i32, w: i32, h: i32, parent: Option<HWND>) {
+    let (sx, sy) = clamp_screen_pos(screen_x, screen_y, w, h);
+    match parent {
+        Some(p) => {
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe {
+                ScreenToClient(p, &mut pt);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    pt.x,
+                    pt.y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        None => unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                sx,
+                sy,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        },
+    }
+}
+
+/// 命中窗口四边/四角的缩放手柄位置（返回 EDGE_* 位掩码；0 表示不在手柄上）。
+fn hit_edges(x: i32, y: i32, w: i32, h: i32, margin: i32) -> u8 {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return 0;
+    }
+    let mut e = 0u8;
+    if x < margin {
+        e |= EDGE_LEFT;
+    } else if x >= w - margin {
+        e |= EDGE_RIGHT;
+    }
+    if y < margin {
+        e |= EDGE_TOP;
+    } else if y >= h - margin {
+        e |= EDGE_BOTTOM;
+    }
+    e
+}
+
+fn resize_cursor_id(edges: u8) -> usize {
+    if edges == 0 {
+        return 0;
+    }
+    let l = edges & EDGE_LEFT != 0;
+    let r = edges & EDGE_RIGHT != 0;
+    let t = edges & EDGE_TOP != 0;
+    let b = edges & EDGE_BOTTOM != 0;
+    if (l && t) || (r && b) {
+        IDC_SIZENWSE
+    } else if (r && t) || (l && b) {
+        IDC_SIZENESW
+    } else if l || r {
+        IDC_SIZEWE
+    } else {
+        IDC_SIZENS
+    }
+}
+
 /// 创建桌面小组件窗口（嵌入桌面层，失败自动降级为置顶浮窗）。
 pub fn create_widget(ptr: *mut App) {
     {
@@ -223,10 +340,9 @@ pub fn create_widget(ptr: *mut App) {
             app.widget = None;
         }
     }
-    let (dpi, w, h, opacity, default_pos, force_fallback, log_path) = {
+    let (dpi, w, h, opacity, default_pos, force_fallback, cfg_topmost, log_path) = {
         let app = unsafe { &mut *ptr };
-        let w = widget_width(app);
-        let h = widget_height(app);
+        let (w, h) = widget_size(app);
         let work = work_area();
         let def = match (app.cfg.ui.widget_x, app.cfg.ui.widget_y) {
             (Some(x), Some(y)) => (x, y),
@@ -239,6 +355,7 @@ pub fn create_widget(ptr: *mut App) {
             app.cfg.widget_opacity_byte(),
             def,
             app.flags.widget_fallback,
+            app.cfg.ui.widget_layer == "topmost",
             app.log_path.clone(),
         )
     };
@@ -277,45 +394,48 @@ pub fn create_widget(ptr: *mut App) {
         app.widget = Some(hwnd);
     }
 
-    // 嵌入桌面层；失败则降级为置顶浮窗
+    // 层级：配置为 topmost 时直接使用置顶浮窗；默认 "bottom" 尝试嵌入桌面层（失败自动降级为置顶浮窗）
     let mut parent: Option<HWND> = None;
     let status;
-    match find_desktop_parent(force_fallback) {
-        Ok(target) => {
-            let target_cls = class_name_of(target);
-            let target_ok = unsafe { IsWindow(target) } != 0;
-            unsafe {
-                SetLastError(0);
-            }
-            let old = unsafe { SetParent(hwnd, target) };
-            let err = unsafe { GetLastError() };
-            let parent_ok = err == 0 && !old.is_null();
-            if parent_ok {
-                // SetParent 不修改样式；改为 WS_CHILD 使坐标相对父窗口且 GetParent 可靠
-                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-                let new_style = (style & !WS_POPUP) | WS_CHILD | WS_VISIBLE;
+    if cfg_topmost && !force_fallback {
+        status = "topmost:configured".to_string();
+    } else {
+        match find_desktop_parent(force_fallback) {
+            Ok(target) => {
+                let target_cls = class_name_of(target);
+                let target_ok = unsafe { IsWindow(target) } != 0;
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+                    SetLastError(0);
                 }
-                let got = unsafe { GetParent(hwnd) };
-                let anc = unsafe { GetAncestor(hwnd, 1) };
-                if got == target || anc == target {
-                    parent = Some(target);
-                    status = format!("embedded:{target_cls}");
-                } else {
-                    status = "fallback:topmost:parent_mismatch".to_string();
-                    let _ = target_ok;
+                let old = unsafe { SetParent(hwnd, target) };
+                let err = unsafe { GetLastError() };
+                let parent_ok = err == 0 && !old.is_null();
+                if parent_ok && target_ok {
+                    // SetParent 不修改样式；改为 WS_CHILD 使坐标相对父窗口且 GetParent 可靠
+                    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+                    let new_style = (style & !WS_POPUP) | WS_CHILD | WS_VISIBLE;
                     unsafe {
-                        SetParent(hwnd, std::ptr::null_mut());
+                        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
                     }
+                    let got = unsafe { GetParent(hwnd) };
+                    let anc = unsafe { GetAncestor(hwnd, 1) };
+                    if got == target || anc == target {
+                        parent = Some(target);
+                        status = format!("embedded:{target_cls}");
+                    } else {
+                        status = "fallback:topmost:parent_mismatch".to_string();
+                        unsafe {
+                            SetParent(hwnd, std::ptr::null_mut());
+                        }
+                    }
+                } else {
+                    status = "fallback:topmost:set_parent_failed".to_string();
+                    let _ = (old, err);
                 }
-            } else {
-                status = "fallback:topmost:set_parent_failed".to_string();
-                let _ = (target_ok, old, err);
             }
-        }
-        Err(reason) => {
-            status = format!("fallback:topmost:{reason}");
+            Err(reason) => {
+                status = format!("fallback:topmost:{reason}");
+            }
         }
     }
 
@@ -337,11 +457,21 @@ pub fn create_widget(ptr: *mut App) {
         app.widget_embed_status = status.clone();
     }
     trim_working_set();
+    let mut wr = rect(0, 0, 0, 0);
+    unsafe {
+        GetWindowRect(hwnd, &mut wr);
+    }
     super::log_line(
         &log_path,
         &format!(
-            "widget created {w}x{h} status={status} pos=({},{})",
-            default_pos.0, default_pos.1
+            "widget created {w}x{h} status={status} layer={} pos=({},{})",
+            if parent.is_some() {
+                "bottom"
+            } else {
+                "topmost"
+            },
+            wr.left,
+            wr.top
         ),
     );
 }
@@ -366,7 +496,7 @@ pub fn destroy_widget(ptr: *mut App) {
     app.widget_back.release();
 }
 
-/// 配置变更后应用（透明度 / TopN 高度变化），保持当前位置。
+/// 配置变更后应用（透明度 / TopN 高度 / 自定义尺寸变化），保持当前位置。
 pub fn apply_config(ptr: *mut App) {
     let (hwnd, opacity, w, h, parent, cfg_pos) = {
         let app = unsafe { &mut *ptr };
@@ -376,11 +506,12 @@ pub fn apply_config(ptr: *mut App) {
         if unsafe { IsWindow(hwnd) } == 0 {
             return;
         }
+        let (w, h) = widget_size(app);
         (
             hwnd,
             app.cfg.widget_opacity_byte(),
-            widget_width(app),
-            widget_height(app),
+            w,
+            h,
             app.widget_parent,
             match (app.cfg.ui.widget_x, app.cfg.ui.widget_y) {
                 (Some(x), Some(y)) => Some((x, y)),
@@ -395,6 +526,31 @@ pub fn apply_config(ptr: *mut App) {
         let (px, py) = cfg_pos.unwrap_or((r.left, r.top));
         position_widget(hwnd, px, py, w, h, parent);
         InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// 嵌入桌面层时周期性确认小组件处于宿主子窗口 Z 序顶层（高于桌面图标层 SHELLDLL_DefView），
+/// 避免“显示桌面”/Explorer 刷新后图标列表重新盖住小组件并拦截鼠标消息。
+pub fn ensure_desktop_z_order(app: &App) {
+    if app.widget_parent.is_none() {
+        return;
+    }
+    let Some(hwnd) = app.widget else {
+        return;
+    };
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 
@@ -532,11 +688,16 @@ fn draw_widget(app: &mut App, hdc: HDC, w: i32, h: i32) {
     fill_rect(hdc, &rect(pad, y, w - pad, y + 1), border);
     y += 1;
 
+    // 底部提示区高度预先确定：Top N 行只绘制能容纳在提示区之上的部分（缩放窗口时自适应）
+    let footer_h = app.scale(44);
+    let footer_top = h - footer_h;
+
     // 4) Top N
     if top_n > 0 {
         y += app.scale(6);
-        let rows = top_rows(&live, top_n);
         let row_h = app.scale(24);
+        let max_rows = ((footer_top - y) / row_h).max(0) as usize;
+        let rows = top_rows(&live, top_n.min(max_rows));
         if rows.is_empty() {
             let rc = rect(pad, y, w - pad, y + row_h);
             draw_text(
@@ -601,13 +762,12 @@ fn draw_widget(app: &mut App, hdc: HDC, w: i32, h: i32) {
     }
 
     // 5) 底部提示/操作说明
-    let footer_h = app.scale(44);
-    let footer = rect(0, h - footer_h, w, h);
+    let footer = rect(0, footer_top, w, h);
     fill_rect(hdc, &rect(pad, footer.top, w - pad, footer.top + 1), border);
     let now = std::time::Instant::now();
     let text = match app.hint.as_ref().filter(|hh| hh.expires > now) {
         Some(hh) => hh.text.clone(),
-        None => "拖动空白处移动 · 双击进程跳转任务管理器 · 右键菜单".to_string(),
+        None => "拖动空白处移动 · 拖边缘缩放 · 双击进程跳转任务管理器 · 右键菜单".to_string(),
     };
     let rc = rect(
         pad,
@@ -674,29 +834,78 @@ pub unsafe extern "system" fn widget_proc(
             }
             0
         }
+        WM_SETCURSOR => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !ptr.is_null() && (lparam & 0xFFFF) as u32 == HTCLIENT {
+                let app = &*ptr;
+                let mut rc = rect(0, 0, 0, 0);
+                GetClientRect(hwnd, &mut rc);
+                let margin = app.scale(6).max(4);
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let id = resize_cursor_id(hit_edges(pt.x, pt.y, rect_w(&rc), rect_h(&rc), margin));
+                if id != 0 {
+                    let hcur = LoadCursorW(std::ptr::null_mut(), id as *const u16);
+                    if !hcur.is_null() {
+                        SetCursor(hcur);
+                    }
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.widget_state.dragging = false;
+                app.widget_state.resizing = 0;
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
             if !ptr.is_null() {
                 let (x, y) = lparam_xy(lparam);
-                let on_target = {
-                    let app = &mut *ptr;
-                    app.widget_state
-                        .row_hits
-                        .iter()
-                        .any(|(r, _)| point_in(r, x, y))
-                };
-                if !on_target {
+                let app = &mut *ptr;
+                let mut rc = rect(0, 0, 0, 0);
+                GetClientRect(hwnd, &mut rc);
+                let margin = app.scale(6).max(4);
+                let edges = hit_edges(x, y, rect_w(&rc), rect_h(&rc), margin);
+                if edges != 0 {
+                    // 命中四边/四角：进入缩放（优先于行点击）
                     let mut cursor = POINT::default();
                     let mut wr = rect(0, 0, 0, 0);
                     GetCursorPos(&mut cursor);
                     GetWindowRect(hwnd, &mut wr);
-                    {
-                        let app = &mut *ptr;
-                        app.widget_state.dragging = true;
-                        app.widget_state.drag_grab_dx = cursor.x - wr.left;
-                        app.widget_state.drag_grab_dy = cursor.y - wr.top;
-                    }
+                    let st = &mut app.widget_state;
+                    st.dragging = false;
+                    st.resizing = edges;
+                    st.resize_start_w = rect_w(&wr);
+                    st.resize_start_h = rect_h(&wr);
+                    st.resize_start_x = wr.left;
+                    st.resize_start_y = wr.top;
+                    st.resize_cursor_x = cursor.x;
+                    st.resize_cursor_y = cursor.y;
                     SetCapture(hwnd);
+                } else {
+                    let on_target = app
+                        .widget_state
+                        .row_hits
+                        .iter()
+                        .any(|(r, _)| point_in(r, x, y));
+                    if !on_target {
+                        let mut cursor = POINT::default();
+                        let mut wr = rect(0, 0, 0, 0);
+                        GetCursorPos(&mut cursor);
+                        GetWindowRect(hwnd, &mut wr);
+                        let st = &mut app.widget_state;
+                        st.dragging = true;
+                        st.drag_grab_dx = cursor.x - wr.left;
+                        st.drag_grab_dy = cursor.y - wr.top;
+                        SetCapture(hwnd);
+                    }
                 }
             }
             0
@@ -704,46 +913,75 @@ pub unsafe extern "system" fn widget_proc(
         WM_MOUSEMOVE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
             if !ptr.is_null() {
-                let (dragging, grab_dx, grab_dy, parent, w, h) = {
-                    let app = &mut *ptr;
-                    (
-                        app.widget_state.dragging,
-                        app.widget_state.drag_grab_dx,
-                        app.widget_state.drag_grab_dy,
-                        app.widget_parent,
-                        widget_width(app),
-                        widget_height(app),
-                    )
-                };
-                if dragging {
+                let resizing = (*ptr).widget_state.resizing;
+                let dragging = (*ptr).widget_state.dragging;
+                if resizing != 0 {
+                    let (
+                        start_w,
+                        start_h,
+                        start_x,
+                        start_y,
+                        cursor_x,
+                        cursor_y,
+                        parent,
+                        min_w,
+                        max_w,
+                        min_h,
+                        max_h,
+                    ) = {
+                        let app = &*ptr;
+                        let st = &app.widget_state;
+                        (
+                            st.resize_start_w,
+                            st.resize_start_h,
+                            st.resize_start_x,
+                            st.resize_start_y,
+                            st.resize_cursor_x,
+                            st.resize_cursor_y,
+                            app.widget_parent,
+                            widget_min_w(app),
+                            widget_max_w(app),
+                            widget_min_h(app),
+                            widget_max_h(app),
+                        )
+                    };
+                    let mut cursor = POINT::default();
+                    GetCursorPos(&mut cursor);
+                    let dx = cursor.x - cursor_x;
+                    let dy = cursor.y - cursor_y;
+                    let mut nw = start_w + if resizing & EDGE_RIGHT != 0 { dx } else { 0 }
+                        - if resizing & EDGE_LEFT != 0 { dx } else { 0 };
+                    let mut nh = start_h + if resizing & EDGE_BOTTOM != 0 { dy } else { 0 }
+                        - if resizing & EDGE_TOP != 0 { dy } else { 0 };
+                    nw = nw.clamp(min_w, max_w);
+                    nh = nh.clamp(min_h, max_h);
+                    let nx = start_x
+                        + if resizing & EDGE_LEFT != 0 {
+                            start_w - nw
+                        } else {
+                            0
+                        };
+                    let ny = start_y
+                        + if resizing & EDGE_TOP != 0 {
+                            start_h - nh
+                        } else {
+                            0
+                        };
+                    set_widget_rect(hwnd, nx, ny, nw, nh, parent);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                } else if dragging {
+                    let (grab_dx, grab_dy, parent, w, h) = {
+                        let app = &*ptr;
+                        let st = &app.widget_state;
+                        let (w, h) = widget_size(app);
+                        (st.drag_grab_dx, st.drag_grab_dy, app.widget_parent, w, h)
+                    };
                     let mut cursor = POINT::default();
                     GetCursorPos(&mut cursor);
                     let sx = cursor.x - grab_dx;
                     let sy = cursor.y - grab_dy;
                     let (sx, sy) = clamp_screen_pos(sx, sy, w, h);
-                    if let Some(p) = parent {
-                        let mut pt = POINT { x: sx, y: sy };
-                        ScreenToClient(p, &mut pt);
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            pt.x,
-                            pt.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    } else {
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            sx,
-                            sy,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
+                    set_widget_rect(hwnd, sx, sy, w, h, parent);
                 }
             }
             0
@@ -751,24 +989,39 @@ pub unsafe extern "system" fn widget_proc(
         WM_LBUTTONUP => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
             if !ptr.is_null() {
-                let was_dragging = {
+                let (was_dragging, was_resizing) = {
                     let app = &mut *ptr;
                     let d = app.widget_state.dragging;
+                    let rz = app.widget_state.resizing;
                     app.widget_state.dragging = false;
-                    d
+                    app.widget_state.resizing = 0;
+                    (d, rz)
                 };
-                if was_dragging {
+                if was_dragging || was_resizing != 0 {
                     ReleaseCapture();
                     let mut wr = rect(0, 0, 0, 0);
                     GetWindowRect(hwnd, &mut wr);
+                    let (w, h) = (rect_w(&wr), rect_h(&wr));
                     let app = &mut *ptr;
                     app.cfg.ui.widget_x = Some(wr.left);
                     app.cfg.ui.widget_y = Some(wr.top);
+                    if was_resizing != 0 {
+                        app.cfg.ui.widget_w = Some(w);
+                        app.cfg.ui.widget_h = Some(h);
+                    }
                     super::save_config_only(app);
-                    super::log_line(
-                        &app.log_path,
-                        &format!("widget moved to ({},{})", wr.left, wr.top),
-                    );
+                    if was_resizing != 0 {
+                        super::log_line(
+                            &app.log_path,
+                            &format!("widget resized to {w}x{h} at ({},{})", wr.left, wr.top),
+                        );
+                        super::set_hint(app, format!("小组件大小已保存：{w}×{h}"), 2);
+                    } else {
+                        super::log_line(
+                            &app.log_path,
+                            &format!("widget moved to ({},{})", wr.left, wr.top),
+                        );
+                    }
                 }
             }
             0
@@ -816,7 +1069,16 @@ fn on_widget_double_click(ptr: *mut App, hwnd: HWND, x: i32, y: i32) {
         hit_target(app, x, y)
     };
     match target {
-        None => super::show_panel(ptr, None),
+        None => {
+            {
+                let app = unsafe { &mut *ptr };
+                super::log_line(
+                    &app.log_path,
+                    "widget double-click empty area -> open panel",
+                );
+            }
+            super::show_panel(ptr, None);
+        }
         Some(HitTarget::Current) => {
             let (name, pid, display) = {
                 let app = unsafe { &mut *ptr };
@@ -831,6 +1093,10 @@ fn on_widget_double_click(ptr: *mut App, hwnd: HWND, x: i32, y: i32) {
                 }
             };
             let app = unsafe { &mut *ptr };
+            super::log_line(
+                &app.log_path,
+                &format!("widget double-click current process={name}"),
+            );
             trigger_jump(app, &name, pid, display.as_deref(), hwnd);
         }
         Some(HitTarget::Process(idx)) => {
@@ -851,6 +1117,10 @@ fn on_widget_double_click(ptr: *mut App, hwnd: HWND, x: i32, y: i32) {
             };
             if let Some((name, pid, display)) = info {
                 let app = unsafe { &mut *ptr };
+                super::log_line(
+                    &app.log_path,
+                    &format!("widget double-click process={name}"),
+                );
                 trigger_jump(app, &name, pid, display.as_deref(), hwnd);
             }
         }
@@ -858,7 +1128,7 @@ fn on_widget_double_click(ptr: *mut App, hwnd: HWND, x: i32, y: i32) {
 }
 
 fn on_widget_right_click(ptr: *mut App, hwnd: HWND) {
-    let (items, controller, pt, cur_info) = {
+    let (items, controller, pt, cur_info, is_topmost, custom_size) = {
         let app = unsafe { &mut *ptr };
         let live = app.live.snapshot();
         let paused = live.state == crate::domain::model::SessionState::Paused;
@@ -869,6 +1139,8 @@ fn on_widget_right_click(ptr: *mut App, hwnd: HWND) {
                 c.display_name.clone(),
             )
         });
+        let is_topmost = app.widget_parent.is_none();
+        let custom_size = app.cfg.ui.widget_w.is_some() || app.cfg.ui.widget_h.is_some();
         let items = vec![
             (
                 201usize,
@@ -888,14 +1160,35 @@ fn on_widget_right_click(ptr: *mut App, hwnd: HWND) {
             ),
             (0usize, String::new(), false),
             (204usize, "隐藏小组件".to_string(), true),
+            (
+                205usize,
+                if is_topmost {
+                    "沉到所有程序最下面（嵌入桌面层）"
+                } else {
+                    "总在所有程序最上面"
+                }
+                .to_string(),
+                true,
+            ),
+            (206usize, "重置为默认大小".to_string(), custom_size),
         ];
         let mut pt = POINT::default();
         unsafe {
             GetCursorPos(&mut pt);
         }
-        (items, app.controller, pt, cur)
+        (items, app.controller, pt, cur, is_topmost, custom_size)
     };
     let cmd = show_popup_menu(controller, &items, pt.x, pt.y);
+    {
+        let app = unsafe { &mut *ptr };
+        super::log_line(
+            &app.log_path,
+            &format!(
+                "widget right-click menu command={cmd} items=7 current={}",
+                if cur_info.is_some() { "yes" } else { "no" }
+            ),
+        );
+    }
     match cmd {
         201 => {
             let app = unsafe { &mut *ptr };
@@ -909,6 +1202,18 @@ fn on_widget_right_click(ptr: *mut App, hwnd: HWND) {
             }
         }
         204 => super::toggle_widget(ptr),
+        205 => super::set_widget_layer(ptr, !is_topmost),
+        206 if custom_size => {
+            {
+                let app = unsafe { &mut *ptr };
+                app.cfg.ui.widget_w = None;
+                app.cfg.ui.widget_h = None;
+                super::save_config_only(app);
+                super::log_line(&app.log_path, "widget size reset to default");
+                super::set_hint(app, "已恢复默认大小", 2);
+            }
+            apply_config(ptr);
+        }
         _ => {}
     }
 }

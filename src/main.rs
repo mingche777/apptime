@@ -1,3 +1,6 @@
+#![windows_subsystem = "windows"]
+// 主程序为 Windows GUI 子系统：双击启动与开机自启均不创建控制台窗口，日志全部写入数据目录日志文件。
+// 命令行交互由控制台子系统的 apptime-cli.exe 提供。
 //! AppTime 主体二进制（M5 / v1.0）：后台常驻采集 + 存储接线 + 托盘/主面板/桌面小组件 + 开机自启/配置热更新。
 //!
 //! 线程：
@@ -34,7 +37,7 @@ const USAGE: &str = "apptime — Windows 按进程口径应用使用时间工具
   --data-dir <目录>       覆盖数据目录（默认 %LOCALAPPDATA%\\AppTimeTracker）\n\
   --autostart             开机自启静默模式（不弹任何窗口/首次引导，仅托盘+小组件并立即采集）\n\
   --no-widget             不创建桌面小组件\n\
-  --widget-fallback       强制桌面小组件使用置顶浮窗降级（验证降级路径）\n\
+  --widget-fallback       强制桌面小组件使用置顶浮窗降级（验证降级路径；正常使用中可在小组件右键菜单/托盘菜单切换“总在最上面/沉到最下面”）\n\
   --smoke-exit-ms <毫秒>  启动后自动正常退出（验证/冒烟）\n\
   --version               显示版本\n\
   --help, -h              显示本帮助\n";

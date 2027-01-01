@@ -188,9 +188,14 @@ pub struct UiConfig {
     pub process_list_sort: String,
     pub hotkey_toggle_pause: String,
     pub hotkey_show_panel: String,
+    /// 桌面小组件层级："bottom"（沉到所有程序最下面/桌面层，默认）或 "topmost"（总在所有程序最上面）。
+    pub widget_layer: String,
     /// 桌面小组件左上角屏幕坐标（None 表示首次使用默认位置：主屏工作区右上角）。
     pub widget_x: Option<i32>,
     pub widget_y: Option<i32>,
+    /// 桌面小组件自定义尺寸（像素；None 表示按 Top N 自动计算默认大小）。
+    pub widget_w: Option<i32>,
+    pub widget_h: Option<i32>,
 }
 
 impl Default for UiConfig {
@@ -202,8 +207,11 @@ impl Default for UiConfig {
             process_list_sort: "duration".to_string(),
             hotkey_toggle_pause: "Ctrl+Alt+P".to_string(),
             hotkey_show_panel: "Ctrl+Alt+T".to_string(),
+            widget_layer: "bottom".to_string(),
             widget_x: None,
             widget_y: None,
+            widget_w: None,
+            widget_h: None,
         }
     }
 }
@@ -320,6 +328,11 @@ impl Config {
         self.storage.flush_interval_s = self.storage.flush_interval_s.clamp(1, 3600);
         self.ui.widget_opacity = self.ui.widget_opacity.clamp(0.2, 1.0);
         self.ui.widget_show_top_n = self.ui.widget_show_top_n.min(20);
+        if !matches!(self.ui.widget_layer.as_str(), "bottom" | "topmost") {
+            self.ui.widget_layer = "bottom".to_string();
+        }
+        self.ui.widget_w = self.ui.widget_w.map(|v| v.clamp(200, 900));
+        self.ui.widget_h = self.ui.widget_h.map(|v| v.clamp(140, 1000));
         if !matches!(
             self.ui.process_list_sort.as_str(),
             "duration" | "cpu" | "memory" | "name"
@@ -401,6 +414,9 @@ mod tests {
         assert!((c.ui.widget_opacity - 0.85).abs() < 1e-9);
         assert_eq!(c.ui.widget_show_top_n, 5);
         assert_eq!(c.ui.process_list_sort, "duration");
+        assert_eq!(c.ui.widget_layer, "bottom");
+        assert_eq!(c.ui.widget_w, None);
+        assert_eq!(c.ui.widget_h, None);
     }
 
     #[test]
@@ -417,6 +433,9 @@ mod tests {
         c.general.idle_threshold_s = u64::MAX;
         c.ui.widget_opacity = 5.0;
         c.ui.widget_show_top_n = 999;
+        c.ui.widget_layer = "bogus".into();
+        c.ui.widget_w = Some(10);
+        c.ui.widget_h = Some(99999);
         c.ui.process_list_sort = "bogus".into();
         c.privacy.exclude_processes = vec!["A.exe".into(), " a.exe ".into(), "".into()];
         c.sanitize();
@@ -424,6 +443,9 @@ mod tests {
         assert!(c.general.idle_threshold_s <= 24 * 3600);
         assert!(c.ui.widget_opacity <= 1.0);
         assert_eq!(c.ui.widget_show_top_n, 20);
+        assert_eq!(c.ui.widget_layer, "bottom");
+        assert_eq!(c.ui.widget_w, Some(200));
+        assert_eq!(c.ui.widget_h, Some(1000));
         assert_eq!(c.ui.process_list_sort, "duration");
         assert_eq!(c.privacy.exclude_processes, vec!["A.exe".to_string()]);
     }
@@ -459,6 +481,9 @@ mod tests {
         c.ui.widget_x = Some(120);
         c.ui.widget_y = Some(80);
         c.ui.widget_opacity = 0.6;
+        c.ui.widget_layer = "topmost".to_string();
+        c.ui.widget_w = Some(360);
+        c.ui.widget_h = Some(420);
         c.privacy.exclude_processes = vec!["Keepass.exe".into()];
         c.general.idle_threshold_s = 15;
         c.save(&path).unwrap();
@@ -467,6 +492,9 @@ mod tests {
         assert!(l.parse_error.is_none());
         assert_eq!(l.config, c);
         assert_eq!(l.config.widget_opacity_byte(), 153);
+        assert_eq!(l.config.ui.widget_layer, "topmost");
+        assert_eq!(l.config.ui.widget_w, Some(360));
+        assert_eq!(l.config.ui.widget_h, Some(420));
     }
 
     #[test]
@@ -522,8 +550,11 @@ widget_show_top_n = 3
 process_list_sort = "cpu"
 hotkey_toggle_pause = "Ctrl+Alt+P"
 hotkey_show_panel = "Ctrl+Alt+T"
+widget_layer = "topmost"
 widget_x = 100
 widget_y = 200
+widget_w = 340
+widget_h = 380
 
 [update]
 check_on_start = false
@@ -558,6 +589,9 @@ backtrack_idle = true
         assert_eq!(c.ui.process_list_sort, "cpu");
         assert_eq!(c.ui.widget_x, Some(100));
         assert_eq!(c.ui.widget_y, Some(200));
+        assert_eq!(c.ui.widget_layer, "topmost");
+        assert_eq!(c.ui.widget_w, Some(340));
+        assert_eq!(c.ui.widget_h, Some(380));
         assert!(!c.update.check_on_start);
         assert!(!c.advanced.media_exempt_idle);
         assert!(c.advanced.backtrack_idle);

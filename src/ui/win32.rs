@@ -104,11 +104,19 @@ pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSEACTIVATE: u32 = 0x0021;
+pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_APP: u32 = 0x8000;
 
 pub const MA_NOACTIVATE: isize = 3;
+pub const HTCLIENT: u32 = 1;
+
+pub const IDC_SIZENWSE: usize = 32642;
+pub const IDC_SIZENESW: usize = 32643;
+pub const IDC_SIZEWE: usize = 32644;
+pub const IDC_SIZENS: usize = 32645;
 
 pub const EN_CHANGE: u16 = 0x0300;
 pub const EN_SETFOCUS: u16 = 0x0100;

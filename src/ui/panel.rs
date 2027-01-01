@@ -55,6 +55,7 @@ struct RowHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
     ToggleWidget,
+    ToggleWidgetTopmost,
     ToggleShowBackground,
     ToggleShowWindows,
     ToggleAutoCleanup,
@@ -1013,6 +1014,15 @@ fn handle_settings_action(ptr: *mut App, action: SettingsAction) {
     match action {
         SettingsAction::ToggleWidget => {
             super::toggle_widget(ptr);
+        }
+        SettingsAction::ToggleWidgetTopmost => {
+            let to_topmost = {
+                let app = unsafe { &*ptr };
+                app.cfg.ui.widget_layer != "topmost"
+            };
+            super::set_widget_layer(ptr, to_topmost);
+            let app = unsafe { &mut *ptr };
+            super::invalidate_windows(app);
         }
         SettingsAction::ToggleShowBackground => {
             let app = unsafe { &mut *ptr };
@@ -2386,6 +2396,17 @@ fn draw_settings(app: &mut App, hdc: HDC, w: i32, h: i32) {
         lx,
         left_right,
         SettingsAction::ToggleWidget,
+    );
+    y += step;
+    draw_toggle(
+        app,
+        hdc,
+        "小组件总在最前（关闭则沉到桌面层）",
+        cfg.ui.widget_layer == "topmost",
+        y,
+        lx,
+        left_right,
+        SettingsAction::ToggleWidgetTopmost,
     );
     y += step;
     draw_toggle(

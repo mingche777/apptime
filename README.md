@@ -2,7 +2,7 @@
 
 Windows 专属、常驻后台的**按进程口径应用使用时间统计工具**：托盘 + 主面板（进程列表）+ 桌面小组件三入口，极低资源占用、开机自启可关闭、**数据只存本机、默认不联网**、MIT / Apache-2.0 双许可开源。
 
-> 当前版本：**v1.0.0**　平台：Windows 10 / 11（x64）　交付形态：NSIS 按用户安装包（免管理员、无 UAC）
+> 当前版本：**v1.2.1**　平台：Windows 10 / 11（x64）　交付形态：NSIS 按用户安装包（免管理员、无 UAC）
 
 ---
 
@@ -10,12 +10,13 @@ Windows 专属、常驻后台的**按进程口径应用使用时间统计工具*
 
 - **统计口径对齐任务管理器**：逐进程计时，键为进程映像名（如 `chrome.exe`），同名多 PID 归并；前台窗口所属进程才产生使用时间；自身不计时。浏览器只按浏览器进程整体计时，**不记录网址/域名/页面标题**。
 - **主面板 = 进程列表**：每行显示进程图标、名称/分组、今日使用时长、CPU、内存；按「应用 / 后台进程 / Windows 进程」分组，可折叠、排序、搜索、展开同名 PID 明细；双击或右键可跳转任务管理器定位（置前 + 剪贴板 + 提示，UIA 可访问时自动选中）。
-- **桌面常驻小组件**：默认显示在桌面（优先嵌入桌面层，失败自动降级为置顶浮窗），展示当前前台进程、本次/今日时长、今日总时长与 Top N 进程；可拖动、调透明度、隐藏，位置持久化。
+- **桌面常驻小组件**：默认沉到桌面层（嵌入桌面，失败自动降级为置顶浮窗），展示当前前台进程、本次/今日时长、今日总时长与 Top N 进程；可拖动空白处移动、拖四边/四角缩放、双击进程跳转任务管理器、右键菜单；支持在「总在所有程序最上面 / 沉到所有程序最下面（桌面层）」之间自由切换、隐藏后从托盘菜单/设置页恢复；位置与尺寸持久化到 `config.toml`。
 - **托盘常驻**：当前前台进程与时长提示；暂停/继续记录、打开面板、隐藏小组件、退出（保留自启）/ 退出并关闭自启。
 - **计时规则**：1 秒采样；60 秒无键鼠输入判定空闲（可调）；**系统有媒体播放（含后台音乐）时不算空闲**（可关闭）；锁屏/休眠/暂停期间不计时；异常间隔不把睡眠时间误记到进程上；跨日按本地日切分。
 - **本地存储与导出**：SQLite（WAL）+ 日汇总；崩溃/强杀后最多丢 1 个 flush 周期；每月自动清理一次最早一天的明细（保留日汇总）；CSV 导出（汇总/明细）；一键清空。
-- **可配置**：`config.toml` 全量热更新（采样周期、空闲阈值、指标周期、排除进程、小组件透明度/TopN/位置、自动清理、媒体豁免等）；设置页提供界面化开关与排除进程编辑。
+- **可配置**：`config.toml` 全量热更新（采样周期、空闲阈值、指标周期、排除进程、小组件透明度/TopN/层级/位置/尺寸、自动清理、媒体豁免等）；设置页提供界面化开关与排除进程编辑。
 - **开机自启与可关闭性**：HKCU `Run` 键 + `StartupApproved\Run` 系统禁用状态双向同步；`--autostart` 静默启动（不弹窗、不弹首次引导、仅托盘 + 小组件并立即采集）；单实例；`asInvoker` 不请求管理员权限，无服务、无驱动、不注入其它进程。
+- **纯 GUI 子系统无黑窗口**：主程序 `apptime.exe` 为 Windows GUI 子系统（双击启动、快捷方式启动、开机自启均不创建控制台/终端窗口），所有日志写入 `logs\apptime.log`；命令行工具 `apptime-cli.exe` 保持控制台子系统。
 
 ## 截图
 
@@ -26,6 +27,39 @@ Windows 专属、常驻后台的**按进程口径应用使用时间统计工具*
 首次运行隐私说明页：
 
 ![首次运行隐私说明](docs/screenshots/first-run.png)
+
+## 桌面小组件：形态、交互与配置
+
+小组件有两种形态（对应 `config.toml` 的 `[ui] widget_layer`），可随时切换且保留位置/尺寸：
+
+| 形态 | `widget_layer` | 说明 |
+|---|---|---|
+| 沉到所有程序最下面（桌面层，默认） | `"bottom"` | 作为桌面宿主窗口（`Progman` 或承载 `SHELLDLL_DefView` 的 `WorkerW`）的子窗口并置于桌面图标层之上，窗口在桌面层、低于所有普通应用窗口，点击桌面/显示桌面后仍可见；若嵌入失败自动降级为置顶浮窗（日志 `status=fallback:topmost:*`） |
+| 总在所有程序最上面（置顶浮窗） | `"topmost"` | 顶层 `WS_EX_TOPMOST` 浮窗，始终位于所有应用窗口之上；`--widget-fallback` 可在默认 `bottom` 配置下强制走置顶浮窗降级路径（用于验证降级形态） |
+
+交互（两种形态一致，真实鼠标操作）：
+
+- **拖动**：在空白处按住左键拖动即可移动窗口；松开后位置写入 `config.toml` 的 `ui.widget_x` / `ui.widget_y`，日志记录 `widget moved to (x,y)`。
+- **缩放**：拖动窗口四边或四角（边缘 6px 逻辑热区，光标随边/角变化）；松开后尺寸写入 `ui.widget_w` / `ui.widget_h`（像素；缺省表示按 `widget_show_top_n` 自动计算默认高度），日志记录 `widget resized to WxH`；右键菜单“重置为默认大小”可清空自定义尺寸。
+- **双击进程**：双击当前进程区或 Top N 列表行跳转任务管理器定位该进程；双击空白处打开主面板。
+- **右键菜单**：暂停/继续记录、打开主面板、在任务管理器中查看当前进程、隐藏小组件、**总在所有程序最上面 / 沉到所有程序最下面（嵌入桌面层）**（随当前形态切换文案）、重置为默认大小。
+- **隐藏与恢复**：右键菜单“隐藏小组件”把 `ui.widget_enabled` 置为 `false` 并销毁窗口（日志 `widget hidden`）；恢复入口为托盘图标右键菜单“显示桌面小组件”，或主面板“设置 → 显示桌面小组件”开关；恢复后沿用上次位置、尺寸与层级。
+
+`config.toml` 中与小组件相关的 `[ui]` 字段（均可手改，保存后约 1 秒内热生效；`widget_layer` 变化会重建窗口）：
+
+```toml
+[ui]
+widget_enabled = true          # 是否显示桌面小组件（右键“隐藏小组件”/托盘/设置页同步维护）
+widget_opacity = 0.85          # 不透明度 0.2–1.0
+widget_show_top_n = 5          # Top N 进程行数（0–20）
+widget_layer = "bottom"        # "bottom"=沉到所有程序最下面（桌面层）；"topmost"=总在所有程序最上面（置顶浮窗）
+widget_x = 1660                # 左上角屏幕坐标（拖动后保存）
+widget_y = 195
+widget_w = 540                 # 自定义宽高（拖动边框缩放后保存；删除或省略则按 TopN 计算默认尺寸）
+widget_h = 516
+```
+
+托盘菜单还提供“桌面小组件：总在最上面 / 沉到最下面（桌面层）”快捷切换项；切换、隐藏、恢复、拖动与缩放都会写入 `logs\apptime.log` 便于排查。小组件底部提示为“拖动空白处移动 · 拖边缘缩放 · 双击进程跳转任务管理器 · 右键菜单”。
 
 ## 数据边界（记什么 / 不记什么）
 
@@ -63,11 +97,11 @@ Windows 专属、常驻后台的**按进程口径应用使用时间统计工具*
 
 ### 下载与校验
 
-发布产物：`AppTimeTracker-Setup-1.0.0.exe` 与 `SHA256SUMS.txt`（同目录）。
+发布产物：`AppTimeTracker-Setup-1.2.1.exe` 与 `SHA256SUMS.txt`（同目录）。
 
 ```powershell
 # 校验 SHA-256（应与 SHA256SUMS.txt / 发布说明一致）
-Get-FileHash .\AppTimeTracker-Setup-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\AppTimeTracker-Setup-1.2.1.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -75,9 +109,9 @@ Get-Content .\SHA256SUMS.txt
 
 ### 交互安装
 
-双击 `AppTimeTracker-Setup-1.0.0.exe`：
+双击 `AppTimeTracker-Setup-1.2.1.exe`：
 
-1. 选择安装目录（默认 `%LOCALAPPDATA%\Programs\AppTimeTracker`，按用户安装、**不需要管理员权限、不弹 UAC**）；
+1. **选择安装位置**：默认 `%LOCALAPPDATA%\Programs\AppTimeTracker`（默认值由 `$LOCALAPPDATA` 变量在运行时展开，按用户安装、**不需要管理员权限、不弹 UAC**）。可直接在输入框输入或点击「浏览(B)...」选择其它当前用户可写目录，支持含**中文与空格**的路径。离开该页前会进行安装前校验：规范化路径（去首尾空白、引号与尾随反斜杠）、要求本机绝对路径、拒绝磁盘根目录与 Windows / Program Files / Common Files 等系统目录、实际创建并试写-删除临时探测文件验证**可写性**；失败时弹出具体原因并留在本页，不会复制文件中途才失败；
 2. 组件页：
    - **AppTimeTracker 主程序（必需）**：`apptime.exe`、`apptime-cli.exe`、许可证、README 与卸载程序；同时创建开始菜单文件夹 `AppTimeTracker`（主程序快捷方式 + “卸载 AppTimeTracker”快捷方式）并写入当前用户的卸载项；
    - **随 Windows 启动（推荐）**：交互安装**默认勾选**，写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AppTimeTracker = "<安装目录>\apptime.exe" --autostart`，并清除可能残留的 `StartupApproved` 禁用标记；
@@ -90,19 +124,19 @@ Get-Content .\SHA256SUMS.txt
 
 ```powershell
 # 静默安装，不启用自启（静默模式默认不勾选自启）
-.\AppTimeTracker-Setup-1.0.0.exe /S
+.\AppTimeTracker-Setup-1.2.1.exe /S
 
 # 静默安装并启用开机自启
-.\AppTimeTracker-Setup-1.0.0.exe /S /AUTOSTART
+.\AppTimeTracker-Setup-1.2.1.exe /S /AUTOSTART
 
 # 静默安装到自定义目录 + 自启 + 桌面快捷方式 + 安装后运行
-.\AppTimeTracker-Setup-1.0.0.exe /S /AUTOSTART /DESKTOPSHORTCUT /D=D:\Tools\AppTimeTracker
+.\AppTimeTracker-Setup-1.2.1.exe /S /AUTOSTART /DESKTOPSHORTCUT /D=D:\Tools\AppTimeTracker
 ```
 
 | 参数 | 适用 | 说明 |
 |---|---|---|
 | `/S` | 安装 / 卸载 | 静默模式（无界面）。安装模式下自启默认**不启用**；卸载模式下默认**保留**用户数据 |
-| `/D=<目录>` | 安装 | NSIS 原生参数：自定义安装目录，**必须放在命令行最后且路径不加引号** |
+| `/D=<目录>` | 安装 | NSIS 原生参数：自定义安装目录，**必须放在命令行最后且路径不加引号**；与交互向导复用同一安装前校验（非法或不可写时静默退出，退出码 `2`） |
 | `/AUTOSTART` | 安装 | 静默安装时启用“随 Windows 启动”（交互安装本就默认勾选） |
 | `/NOAUTOSTART` | 安装 | 强制不启用自启（交互/静默均生效），并清理已有的 Run/StartupApproved 项 |
 | `/DESKTOPSHORTCUT` | 安装 | 创建桌面快捷方式（静默模式默认不创建） |
@@ -116,7 +150,7 @@ Get-Content .\SHA256SUMS.txt
 
 - 保留 `%LOCALAPPDATA%\AppTimeTracker` 下的全部用户数据与配置（升级不触碰该目录）；
 - 若旧版本正在运行：交互安装会提示并**自动正常退出旧进程**（`WM_CLOSE` → 采集线程结束当前片段、flush 数据后退出；超时才强制结束，异常退出恢复兜底最多丢 1 个 flush 周期），再替换程序文件；静默安装自动完成同样流程；
-- 安装目录默认沿用上次的 `InstallLocation`（读取卸载注册表项），卸载项版本号与文件一并更新。
+- 安装目录默认沿用上次的 `InstallLocation`（读取卸载注册表项，自定义安装目录同样沿用；向导目录页会预填该路径），卸载项版本号与文件一并更新。
 
 ### 卸载
 
@@ -157,7 +191,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_installer.ps1
 # 指定 makensis 位置：... -File scripts\build_installer.ps1 -Makensis "C:\Program Files (x86)\NSIS\makensis.exe"
 ```
 
-构建脚本默认从 `Cargo.toml` 读取版本号（例如 `1.0.0` → 文件名 `AppTimeTracker-Setup-1.0.0.exe`、数值版本 `1.0.0.0`），可用 `-Version` 覆盖；脚本会校验可执行文件 ≤ 10 MB、安装包 ≤ 15 MB，并写出 `SHA256SUMS.txt`。
+构建脚本默认从 `Cargo.toml` 读取版本号（例如 `1.2.1` → 文件名 `AppTimeTracker-Setup-1.2.1.exe`、数值版本 `1.2.1.0`），可用 `-Version` 覆盖；脚本会校验可执行文件 ≤ 10 MB、安装包 ≤ 15 MB，并写出 `SHA256SUMS.txt`。
 
 ### 可选代码签名（默认留空）
 
