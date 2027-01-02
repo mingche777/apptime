@@ -1,8 +1,10 @@
 //! Windows 采集器实现：每 Δ 产出一帧 `Sample`。
 //!
-//! - 前台窗口 → PID → 映像名（UWP 映射到真实进程）；本工具自身 PID 与排除列表标记为 `Excluded`；
-//!   前台仅用于界面展示"当前前台进程"与高亮，不再决定计时归属；
+//! - 前台窗口 → PID → 映像名（UWP 映射到真实进程）；本工具自身进程映射为 `Unknown`（沿用上一个
+//!   当前应用，打开本工具面板不会把"当前前台应用"切成本工具或清空）；排除列表标记为 `Excluded`；
+//!   前台仅用于界面展示"当前前台应用"与高亮，不再决定计时归属；
 //! - 前台切换去抖动（连续 2 个有效采样一致才切换；NULL 视为噪声）；
+//! - 锁屏期间不更新前台去抖动（保持锁屏前的当前应用展示不变）；
 //! - 空闲：`GetLastInputInfo`（仅用于界面 Idle 状态显示，空闲仍计入时长）；
 //! - 锁屏：输入桌面是否为 Winlogon/Disconnect；锁屏/休眠不计时；
 //! - 媒体检测按需（用于界面状态展示，不影响计时归属）：仅在空闲阈值 75% 以上触发，
@@ -151,7 +153,10 @@ impl Collector for WindowsCollector {
         let raw_fg = match &raw_target {
             None => Foreground::Unknown,
             Some(t) => {
-                if self.resolver.is_suppressed(t.pid, &t.name) {
+                if self.resolver.is_own_process(t.pid, &t.name) {
+                    // 本工具自身面板/窗口成为前台时视为"无前台变化"，保持上一个当前应用。
+                    Foreground::Unknown
+                } else if self.resolver.is_suppressed(t.pid, &t.name) {
                     Foreground::Excluded {
                         pid: t.pid,
                         name: t.name.clone(),
@@ -164,7 +169,16 @@ impl Collector for WindowsCollector {
                 }
             }
         };
-        let stable_fg = self.debouncer.observe(raw_fg);
+        // 锁屏期间不喂给去抖动器，保持稳定值仍为锁屏前的当前应用（避免 LockApp 等系统进程
+        // 把当前应用冲掉；锁屏/暂停期间今日累计本身由状态机关闭全部片段）。
+        let stable_fg = if locked {
+            self.debouncer
+                .stable()
+                .cloned()
+                .unwrap_or(Foreground::Unknown)
+        } else {
+            self.debouncer.observe(raw_fg)
+        };
 
         // 2) 媒体状态检测（按需低频；仅用于界面展示，不影响计时）
         let mut media_playing_raw = false;

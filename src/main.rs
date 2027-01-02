@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apptime::autostart;
 use apptime::config::{default_data_dir, AppPaths, Config};
-use apptime::domain::model::{Foreground, ProcessMetricInput};
+use apptime::domain::model::{process_key, Foreground, ProcessMetricInput};
 use apptime::domain::process_resolver::ProcessResolver;
 use apptime::domain::rules::{default_media_whitelist, default_process_rules};
 use apptime::domain::session_state::local_day_string;
@@ -490,6 +490,7 @@ fn collector_loop(
     let mut shutdown_done = false;
     let mut last_running: Vec<String> = Vec::new();
     let mut last_state: Option<apptime::domain::model::SessionState> = None;
+    let mut last_current: Option<(String, i64)> = None;
 
     loop {
         let wait = next_tick.saturating_duration_since(Instant::now());
@@ -627,8 +628,32 @@ fn collector_loop(
             last_state = Some(cur_state);
         }
 
-        // 3) 发布实时状态
-        tracker.publish_live(collector.now_mono(), now_wall_ms());
+        // 3) 发布实时状态；当前前台应用变化时写一行日志，便于实机验证核对今日累计与开始时刻
+        let live_snap = tracker.publish_live(collector.now_mono(), now_wall_ms());
+        let current_tag = live_snap
+            .current
+            .as_ref()
+            .map(|c| (process_key(&c.name), c.today_first_used_utc_ms));
+        if current_tag != last_current {
+            match &live_snap.current {
+                Some(cur) => log_line(
+                    &log_path,
+                    &format!(
+                        "current app name={} display={} today_s={} first_used_utc_ms={} state={}",
+                        cur.name,
+                        cur.display_name,
+                        cur.today_duration_s,
+                        cur.today_first_used_utc_ms,
+                        cur_state.as_str()
+                    ),
+                ),
+                None => log_line(
+                    &log_path,
+                    &format!("current app none state={}", cur_state.as_str()),
+                ),
+            }
+            last_current = current_tag;
+        }
 
         tick_no = tick_no.wrapping_add(1);
         next_tick += interval;
@@ -665,10 +690,23 @@ fn handle_command(
 ) -> bool {
     match cmd {
         Command::Pause => {
-            if let Err(e) = tracker.pause(collector.now_mono()) {
+            let now = collector.now_mono();
+            if let Err(e) = tracker.pause(now) {
                 log_line(log_path, &format!("pause error: {e}"));
             }
-            let _ = tracker.publish_live(collector.now_mono(), now_wall_ms());
+            let snap = tracker.publish_live(now, now_wall_ms());
+            if let Some(cur) = &snap.current {
+                log_line(
+                    log_path,
+                    &format!(
+                        "paused current name={} display={} today_s={} first_used_utc_ms={}",
+                        cur.name,
+                        cur.display_name,
+                        cur.today_duration_s,
+                        cur.today_first_used_utc_ms
+                    ),
+                );
+            }
             log_line(log_path, "paused recording by user");
             let _ = live;
             false

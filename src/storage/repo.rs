@@ -549,6 +549,25 @@ impl Store {
         self.sessions_filtered(Some(day), Some(day), None)
     }
 
+    /// 某日各进程在 `usage_session` 中的最早片段开始时间（UTC 秒），按进程名返回。
+    ///
+    /// 仅用于启动时恢复「今日第一次开始使用时刻」；若该日明细已被月度清理则返回空。
+    pub fn daily_first_started_at(&self, day: &str) -> StorageResult<Vec<(String, i64)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT p.name, MIN(s.started_at)
+             FROM usage_session s
+             JOIN process p ON p.id = s.process_id
+             WHERE s.day = ?1
+             GROUP BY s.process_id, p.name",
+        )?;
+        let rows = stmt
+            .query_map(params![day], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// 按日期范围/进程名（不区分大小写）查询明细片段；按开始时间升序。
     pub fn sessions_filtered(
         &self,

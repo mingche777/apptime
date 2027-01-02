@@ -7,7 +7,8 @@
 //!     `SHELLDLL_DefView` 的 `WorkerW`）的子窗口，并置于 `SHELLDLL_DefView` 之上，鼠标消息可达；
 //!     若嵌入失败自动降级为置顶浮窗；
 //!   - `"topmost"`（总在所有程序最上面）：置顶浮窗（`WS_EX_TOPMOST`）；
-//! - 内容：当前前台进程（显示名/进程名/分组）+ 本次/今日已用 + 今日总时长 + Top N 进程；
+//! - 内容：当前前台应用（应用名/进程名/分组）+ 今日累计时长（含实时）+ 今日第一次开始使用时刻 + Top N 进程；
+//!   自 1.4.0 起移除「今日合计」总时长展示，主位置按「屏幕使用时间」语义显示当前应用的今日累计与开始时间；
 //! - 交互：空白区拖动（位置保存到 config.toml）、拖四边/四角缩放（尺寸保存到 config.toml）、
 //!   右键菜单（暂停/继续、打开主面板、任务管理器跳转、隐藏、置顶/置底切换、重置大小）、
 //!   双击进程/列表项跳转任务管理器、双击空白打开主面板；状态显示计时中/空闲中（仍在计时）/媒体播放中/已暂停；
@@ -16,7 +17,9 @@
 use std::ffi::c_void;
 
 use crate::domain::model::ProcessLiveRow;
-use crate::live::{format_duration, format_duration_compact, state_label, LiveState};
+use crate::live::{
+    format_duration, format_duration_compact, format_start_time, state_label, LiveState,
+};
 
 use super::win32::*;
 use super::{trigger_jump, App};
@@ -160,7 +163,8 @@ fn apply_opacity(hwnd: HWND, opacity: u8) {
 
 fn default_widget_height(app: &App) -> i32 {
     let top_n = app.cfg.ui.widget_show_top_n.min(10) as i32;
-    app.scale(24 + 60 + 1 + 38 + 1)
+    // 头部(8+18+4) + 当前应用(56) + 分隔线(1) + Top N + 底部提示(44)
+    app.scale(8 + 18 + 4 + 56 + 1)
         + if top_n > 0 {
             app.scale(6) + top_n * app.scale(24)
         } else {
@@ -624,103 +628,113 @@ fn draw_widget(app: &mut App, hdc: HDC, w: i32, h: i32) {
     }
     y += header_h + app.scale(4);
 
-    // 2) 当前前台进程
+    // 2) 当前前台应用：应用名 + 今日累计时长（实时）+ 今日第一次开始使用时刻
+    //    自 1.4.0 起不再显示「今日合计」；今日累计沿用运行即累计口径，后台/切走仍继续增长。
     let cur_h = app.scale(56);
     let cur_block = rect(0, y, w, y + cur_h);
     if let Some(cur) = &live.current {
-        let name_rc = rect(pad, y, w - pad - app.scale(92), y + app.scale(26));
-        draw_text(
-            hdc,
-            &cur.display_name,
-            &name_rc,
-            text_main,
-            DT_LEFT,
-            font_title,
-        );
-        let elapsed_text = format!("本次 {}", format_duration_compact(cur.elapsed_s));
-        let elapsed_rc = rect(w - pad - app.scale(96), y, w - pad, y + app.scale(26));
-        draw_text(hdc, &elapsed_text, &elapsed_rc, green, DT_RIGHT, font_small);
+        let display = if cur.display_name.trim().is_empty() {
+            cur.name.as_str()
+        } else {
+            cur.display_name.as_str()
+        };
         let secondary = {
             let pn = cur.name.trim();
             let dn = cur.display_name.trim();
             if !dn.eq_ignore_ascii_case(pn) && !dn.is_empty() {
                 pn.to_string()
             } else if let Some(label) = &cur.group_label {
-                label.clone()
+                if !label.trim().eq_ignore_ascii_case(dn) && !label.trim().is_empty() {
+                    label.clone()
+                } else {
+                    String::new()
+                }
             } else {
-                pn.to_string()
+                String::new()
             }
         };
-        let sec_rc = rect(
-            pad,
-            y + app.scale(26),
-            w - pad - app.scale(92),
-            y + app.scale(48),
+        let sec_w = if secondary.is_empty() {
+            0
+        } else {
+            text_width(hdc, &secondary, font_small)
+        };
+        let name_r = if secondary.is_empty() {
+            w - pad
+        } else {
+            (w - pad - sec_w - app.scale(10)).max(pad + app.scale(40))
+        };
+        let name_rc = rect(pad, y, name_r, y + app.scale(26));
+        draw_text(hdc, display, &name_rc, text_main, DT_LEFT, font_title);
+        if !secondary.is_empty() {
+            let sec_rc = rect(name_r + app.scale(6), y, w - pad, y + app.scale(26));
+            draw_text(hdc, &secondary, &sec_rc, text_muted, DT_RIGHT, font_small);
+        }
+
+        // 第二行右侧：开始 HH:MM（跨日自动带日期）
+        let start_text = format!(
+            "开始 {}",
+            format_start_time(
+                cur.today_first_used_utc_ms,
+                &live.today_day,
+                live.local_offset_sec
+            )
         );
-        draw_text(hdc, &secondary, &sec_rc, text_muted, DT_LEFT, font_small);
-        let today_text = format!("今日 {}", format_duration_compact(cur.today_duration_s));
-        let today_rc = rect(
-            w - pad - app.scale(96),
+        let start_w = text_width(hdc, &start_text, font_small);
+        let start_rc = rect(
+            w - pad - start_w - app.scale(2),
             y + app.scale(26),
             w - pad,
-            y + app.scale(48),
+            y + app.scale(52),
         );
         draw_text(
             hdc,
-            &today_text,
-            &today_rc,
+            &start_text,
+            &start_rc,
             text_muted,
             DT_RIGHT,
             font_small,
         );
+
+        // 第二行左侧：今日 + 今日累计时长（按秒显示并持续刷新，宽度不足自动降字号）
+        let label_text = "今日";
+        let label_w = text_width(hdc, label_text, font_small);
+        let label_rc = rect(
+            pad,
+            y + app.scale(26),
+            pad + label_w + app.scale(2),
+            y + app.scale(52),
+        );
+        draw_text(hdc, label_text, &label_rc, text_muted, DT_LEFT, font_small);
+        let dur_text = format_duration(cur.today_duration_s);
+        let dur_left = pad + label_w + app.scale(6);
+        let dur_right = (w - pad - start_w - app.scale(12)).max(dur_left + app.scale(30));
+        let dur_avail = (dur_right - dur_left).max(app.scale(30));
+        let mut dur_font = app.fonts.big;
+        if text_width(hdc, &dur_text, dur_font) > dur_avail {
+            dur_font = font_title;
+        }
+        if text_width(hdc, &dur_text, dur_font) > dur_avail {
+            dur_font = font_bold;
+        }
+        if text_width(hdc, &dur_text, dur_font) > dur_avail {
+            dur_font = font_ui;
+        }
+        let dur_rc = rect(dur_left, y + app.scale(24), dur_right, y + app.scale(52));
+        draw_text(hdc, &dur_text, &dur_rc, green, DT_LEFT, dur_font);
         hits.push((cur_block, HitTarget::Current));
     } else {
         let name_rc = rect(pad, y + app.scale(6), w - pad, y + app.scale(30));
-        draw_text(hdc, "暂无前台进程", &name_rc, text_muted, DT_LEFT, font_ui);
+        draw_text(hdc, "暂无前台应用", &name_rc, text_muted, DT_LEFT, font_ui);
         let sub = match live.state {
             crate::domain::model::SessionState::Paused => "点击托盘或右键继续记录",
+            crate::domain::model::SessionState::Locked => "已锁屏（暂停计时）",
+            crate::domain::model::SessionState::Suspended => "系统休眠/挂起（暂停计时）",
             _ => "等待前台窗口活动",
         };
         let sub_rc = rect(pad, y + app.scale(28), w - pad, y + app.scale(48));
         draw_text(hdc, sub, &sub_rc, text_muted, DT_LEFT, font_small);
     }
     y += cur_h;
-    fill_rect(hdc, &rect(pad, y, w - pad, y + 1), border);
-    y += 1;
-
-    // 3) 今日合计（并行累计可能很大，按可用宽度自动降字号避免截断）
-    let total_h = app.scale(38);
-    let total_label_text = "今日合计";
-    let label_w = text_width(hdc, total_label_text, font_ui);
-    let total_label = rect(pad, y, pad + label_w + app.scale(4), y + total_h);
-    draw_text(
-        hdc,
-        total_label_text,
-        &total_label,
-        text_muted,
-        DT_LEFT,
-        font_ui,
-    );
-    let total_text = format_duration(live.today_total_s);
-    let val_left = pad + label_w + app.scale(12);
-    let val_avail = (w - pad - val_left).max(app.scale(40));
-    let mut total_font = app.fonts.big;
-    if text_width(hdc, &total_text, total_font) > val_avail {
-        total_font = app.fonts.title;
-    }
-    if text_width(hdc, &total_text, total_font) > val_avail {
-        total_font = app.fonts.ui;
-    }
-    let total_val = rect(val_left, y, w - pad, y + total_h);
-    draw_text(
-        hdc,
-        &total_text,
-        &total_val,
-        text_main,
-        DT_RIGHT,
-        total_font,
-    );
-    y += total_h;
     fill_rect(hdc, &rect(pad, y, w - pad, y + 1), border);
     y += 1;
 

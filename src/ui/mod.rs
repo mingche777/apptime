@@ -25,8 +25,8 @@ use crate::config::{AppPaths, Config};
 use crate::domain::model::{ProcessGroupKind, SessionState};
 use crate::export::ExportResult;
 use crate::live::{
-    format_duration, format_duration_compact, state_label, tray_tooltip, Command, LiveHandle,
-    LiveState, ProcessSortKey,
+    format_duration, format_duration_compact, format_start_time, state_label, tray_tooltip,
+    Command, LiveHandle, LiveState, ProcessSortKey,
 };
 use crate::platform::windows::taskmgr_jump::{
     jump_to_taskmgr, spawn_uia_select, JumpRequest, UiaOutcome,
@@ -761,13 +761,25 @@ fn show_tray_menu(ptr: *mut App) {
         let app = unsafe { &mut *ptr };
         let live = app.live.snapshot();
         let mut items: Vec<(usize, String, bool)> = Vec::new();
-        items.push((
-            1000,
-            format!("今日合计 {}", format_duration(live.today_total_s)),
-            false,
-        ));
         let cur_text = match &live.current {
-            Some(c) => format!("当前：{}（{}）", c.name, format_duration(c.elapsed_s)),
+            Some(c) => {
+                let display = if c.display_name.trim().is_empty() {
+                    c.name.as_str()
+                } else {
+                    c.display_name.as_str()
+                };
+                let start = format_start_time(
+                    c.today_first_used_utc_ms,
+                    &live.today_day,
+                    live.local_offset_sec,
+                );
+                format!(
+                    "当前：{} · 今日 {} · 开始 {}",
+                    display,
+                    format_duration(c.today_duration_s),
+                    start
+                )
+            }
             None => format!("当前：{}", state_label(live.state, live.media_playing)),
         };
         items.push((1001, cur_text, false));

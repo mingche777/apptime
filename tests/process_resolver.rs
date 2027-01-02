@@ -170,6 +170,14 @@ fn exclusion_is_case_insensitive_and_includes_self_pid() {
     assert!(r.is_suppressed(4242, "chrome.exe"));
     assert!(r.is_suppressed(123, "1password.exe"));
     assert!(!r.is_suppressed(123, "chrome.exe"));
+    // 自身进程识别（采集器据此把本工具面板成为前台视为无前台变化，而非普通排除项）
+    assert!(r.is_own_process(4242, "chrome.exe"));
+    assert!(!r.is_own_process(123, "chrome.exe"));
+    assert!(!r.is_own_process(123, "1password.exe"));
+    let named = ProcessResolver::new(default_process_rules(), Vec::<String>::new())
+        .with_self_name("apptime.exe");
+    assert!(named.is_own_process(1, "AppTime.exe"));
+    assert!(!named.is_own_process(1, "chrome.exe"));
 }
 
 #[test]

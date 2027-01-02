@@ -26,10 +26,10 @@ ManifestSupportedOS Win10
 !include "Sections.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.3.0"
+  !define VERSION "1.4.0"
 !endif
 !ifndef NUMVERSION
-  !define NUMVERSION "1.3.0.0"
+  !define NUMVERSION "1.4.0.0"
 !endif
 !ifndef ROOT
   !define ROOT ".."

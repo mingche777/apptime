@@ -17,9 +17,9 @@ use crate::config::Config;
 use crate::domain::model::{process_key, ProcessGroupKind};
 use crate::export::ExportResult;
 use crate::live::{
-    format_cpu_pct, format_duration, format_duration_compact, format_memory_mb, group_kind_order,
-    group_title, row_secondary_text, sort_row_indices, state_label, visible_row_indices,
-    ProcessSortKey,
+    format_cpu_pct, format_duration, format_duration_compact, format_memory_mb, format_start_time,
+    group_kind_order, group_title, row_secondary_text, sort_row_indices, state_label,
+    visible_row_indices, ProcessSortKey,
 };
 use crate::storage::{DailyStatRow, StorageConfig, Store};
 
@@ -1345,52 +1345,13 @@ fn c_blue() -> COLORREF {
 
 fn draw_top_bar(app: &mut App, hdc: HDC, w: i32, h: i32, live: &crate::live::LiveState) {
     let font_title = app.fonts.title;
+    let font_bold = app.fonts.bold;
     let font_ui = app.fonts.ui;
     let font_small = app.fonts.small;
     let top_h = app.scale(44);
     fill_rect(hdc, &rect(0, 0, w, h), rgb(255, 255, 255));
-    // 标题：今日合计
-    let total_text = format!("今日合计 {}", format_duration(live.today_total_s));
-    let title_rc = rect(
-        app.scale(16),
-        app.scale(6),
-        w - app.scale(300),
-        app.scale(40),
-    );
-    draw_text(hdc, &total_text, &title_rc, c_text(), DT_LEFT, font_title);
-    let tw = text_width(hdc, &total_text, font_title);
-    // 状态点 + 状态文案
-    let dot_x = app.scale(16) + tw + app.scale(16);
-    let dot_r = app.scale(5).max(3);
-    fill_circle(
-        hdc,
-        dot_x,
-        top_h / 2,
-        dot_r,
-        super::state_color(live.state, live.media_playing),
-    );
-    let state_text = state_label(live.state, live.media_playing);
-    let state_rc = rect(
-        dot_x + dot_r + app.scale(6),
-        app.scale(6),
-        w - app.scale(260),
-        app.scale(40),
-    );
-    draw_text(hdc, state_text, &state_rc, c_muted(), DT_LEFT, font_ui);
-    // 新计时口径说明：运行即计入，可与其他程序重叠
-    let state_w = text_width(hdc, state_text, font_ui);
-    let note_x = dot_x + dot_r + app.scale(6) + state_w + app.scale(14);
-    let note_rc = rect(note_x, app.scale(8), w - app.scale(206), app.scale(38));
-    draw_text(
-        hdc,
-        crate::live::TIMING_NOTE,
-        &note_rc,
-        c_muted(),
-        DT_LEFT,
-        font_small,
-    );
 
-    // 右侧标签页
+    // 右侧标签页（先算位置，左侧主信息区不得覆盖标签页）
     let tabs = [
         (PanelTab::Today, "今日"),
         (PanelTab::History, "历史"),
@@ -1400,11 +1361,103 @@ fn draw_top_bar(app: &mut App, hdc: HDC, w: i32, h: i32, live: &crate::live::Liv
     let tab_h = app.scale(28);
     let gap = app.scale(4);
     let total_w = tab_w * 3 + gap * 2;
-    let start_x = w - app.scale(16) - total_w;
+    let tabs_left = w - app.scale(16) - total_w;
+    let content_left = app.scale(16);
+    let content_right = tabs_left - app.scale(12);
+
+    // 主位置：当前前台应用（应用名 + 今日累计时长 + 今日第一次开始使用时刻）。
+    // 已按 1.4.0 要求移除「今日合计」；今日累计随每秒刷新，切走/后台仍继续增长。
+    let row1_rc = rect(content_left, app.scale(2), content_right, app.scale(26));
+    let row2_y0 = app.scale(23);
+    let row2_y1 = app.scale(42);
+    let row2_cy = (row2_y0 + row2_y1) / 2;
+    let dot_r = app.scale(5).max(3);
+    let state_text = state_label(live.state, live.media_playing);
+    let note_w = text_width(hdc, crate::live::TIMING_NOTE, font_small);
+    let mut row2_x = content_left;
+
+    if let Some(cur) = &live.current {
+        let display = if cur.display_name.trim().is_empty() {
+            cur.name.as_str()
+        } else {
+            cur.display_name.as_str()
+        };
+        let dur_text = format!("今日 {}", format_duration(cur.today_duration_s));
+        // 时长用醒目的主字号；若与长应用名挤在一起则降一级字号
+        let avail = (content_right - content_left).max(app.scale(120));
+        let dur_font = if text_width(hdc, &dur_text, font_title) * 100 / avail.max(1) <= 55 {
+            font_title
+        } else {
+            font_bold
+        };
+        let dur_w = text_width(hdc, &dur_text, dur_font);
+        let dur_rc = rect(
+            content_right - dur_w - app.scale(2),
+            app.scale(2),
+            content_right,
+            app.scale(26),
+        );
+        draw_text(hdc, &dur_text, &dur_rc, c_blue(), DT_RIGHT, dur_font);
+        let name_rc = rect(
+            content_left,
+            app.scale(2),
+            (content_right - dur_w - app.scale(10)).max(content_left + app.scale(40)),
+            app.scale(26),
+        );
+        draw_text(hdc, display, &name_rc, c_text(), DT_LEFT, font_title);
+
+        // 第二行：开始时间 + 状态 + 口径说明
+        let start_text = format!(
+            "开始 {}",
+            format_start_time(
+                cur.today_first_used_utc_ms,
+                &live.today_day,
+                live.local_offset_sec
+            )
+        );
+        let start_w = text_width(hdc, &start_text, font_small);
+        let start_rc = rect(row2_x, row2_y0, row2_x + start_w + app.scale(4), row2_y1);
+        draw_text(hdc, &start_text, &start_rc, c_muted(), DT_LEFT, font_small);
+        row2_x += start_w + app.scale(14);
+    } else {
+        draw_text(hdc, "暂无前台应用", &row1_rc, c_text(), DT_LEFT, font_title);
+    }
+
+    // 状态点 + 状态文案 + 新计时口径说明
+    let dot_x = row2_x + dot_r;
+    fill_circle(
+        hdc,
+        dot_x,
+        row2_cy,
+        dot_r,
+        super::state_color(live.state, live.media_playing),
+    );
+    let state_x = row2_x + dot_r * 2 + app.scale(6);
+    let state_w = text_width(hdc, state_text, font_small);
+    let state_rc = rect(
+        state_x,
+        row2_y0,
+        (state_x + state_w + app.scale(4)).min(content_right),
+        row2_y1,
+    );
+    draw_text(hdc, state_text, &state_rc, c_muted(), DT_LEFT, font_small);
+    let note_x = state_x + state_w + app.scale(14);
+    if note_x + note_w <= content_right {
+        let note_rc = rect(note_x, row2_y0, note_x + note_w + app.scale(2), row2_y1);
+        draw_text(
+            hdc,
+            crate::live::TIMING_NOTE,
+            &note_rc,
+            c_muted(),
+            DT_LEFT,
+            font_small,
+        );
+    }
+
     let tab_y = (top_h - tab_h) / 2;
     app.panel_state.tab_hits.clear();
     for (i, (tab, label)) in tabs.iter().enumerate() {
-        let x0 = start_x + i as i32 * (tab_w + gap);
+        let x0 = tabs_left + i as i32 * (tab_w + gap);
         let r = rect(x0, tab_y, x0 + tab_w, tab_y + tab_h);
         let active = app.panel_state.tab == *tab;
         if active {
@@ -1417,7 +1470,7 @@ fn draw_top_bar(app: &mut App, hdc: HDC, w: i32, h: i32, live: &crate::live::Liv
             &r,
             color,
             DT_CENTER,
-            if active { app.fonts.bold } else { font_ui },
+            if active { font_bold } else { font_ui },
         );
         app.panel_state.tab_hits.push((r, *tab));
     }

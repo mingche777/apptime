@@ -103,6 +103,14 @@ impl ProcessResolver {
         names
     }
 
+    /// 是否为本工具自身进程（自身 PID 或当前可执行文件名）。
+    ///
+    /// 采集器用它把本工具自己的面板/窗口视为"无前台变化"（映射为 `Foreground::Unknown`），
+    /// 这样打开本工具面板时当前应用显示不会被切换成工具自身或清空。
+    pub fn is_own_process(&self, pid: u32, name: &str) -> bool {
+        self.self_pid == Some(pid) || self.is_self_name(name)
+    }
+
     /// 平台层的"强制排除"：本工具自身 PID / 进程名，或命中排除列表的进程名。
     pub fn is_suppressed(&self, pid: u32, name: &str) -> bool {
         self.self_pid == Some(pid) || self.is_self_name(name) || self.is_excluded(name)

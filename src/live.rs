@@ -10,12 +10,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::domain::model::{process_key, ProcessGroupKind, ProcessLiveRow, SessionState};
+use crate::domain::session_state::civil_from_days;
 use crate::export::ExportResult;
 
 /// 界面提示文案：新计时口径（运行即计入，可与其他程序重叠）。
 pub const TIMING_NOTE: &str = "运行即计入，可与其他程序重叠";
 
 /// 当前前台且参与计时的进程信息（仅用于界面展示，不影响时长归属）。
+///
+/// 自 1.4.0 起界面按手机「屏幕使用时间」语义展示当前应用的**今日累计**与**今日首次开始使用时刻**：
+/// 切换前台只切换展示对象，不重置、不停止累计；后台运行期间今日累计继续增长。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentProcessInfo {
     pub name: String,
@@ -23,11 +27,10 @@ pub struct CurrentProcessInfo {
     pub display_name: String,
     pub group_kind: ProcessGroupKind,
     pub group_label: Option<String>,
-    /// 该进程当前打开片段开始时的 UTC 毫秒（仅展示）。
-    pub started_wall_utc_ms: i64,
-    /// 该进程当前打开片段已持续秒数（向下取整，随每秒刷新增长）。
-    pub elapsed_s: u32,
+    /// 今日该进程累计使用秒数（已关闭片段账本 + 当前打开片段实时值；随每秒刷新增长）。
     pub today_duration_s: u32,
+    /// 今日第一次开始使用该进程的 UTC 毫秒（界面按本地时区显示为 HH:MM，跨日带日期）。
+    pub today_first_used_utc_ms: i64,
 }
 
 /// 实时状态快照（对应方案 5.1）。
@@ -42,7 +45,10 @@ pub struct LiveState {
     pub current: Option<CurrentProcessInfo>,
     /// 今日本地日历日 `YYYY-MM-DD`。
     pub today_day: String,
+    /// 本地时区相对 UTC 的偏移秒数（用于把今日首次开始使用时刻格式化为本地时间）。
+    pub local_offset_sec: i32,
     /// 今日各进程运行时长合计（含所有打开片段的实时值；同一时段可重叠，可能大于实际经过时间）。
+    /// 自 1.4.0 起界面不再展示该合计，仅保留供内部日志与兼容使用。
     pub today_total_s: u32,
     /// 当前运行进程列表（同名 PID 归并；系统进程与排除项已过滤；时长列含并行打开片段的实时值）。
     pub processes: Vec<ProcessLiveRow>,
@@ -66,6 +72,7 @@ impl Default for LiveState {
             media_playing: false,
             current: None,
             today_day: String::new(),
+            local_offset_sec: 0,
             today_total_s: 0,
             processes: Vec::new(),
             metrics_updated_wall_ms: 0,
@@ -200,24 +207,56 @@ pub fn state_label(state: SessionState, media_playing: bool) -> &'static str {
     }
 }
 
-/// 托盘提示文本（≤ 127 字符，Windows 托盘 tooltip 上限 128）。
-pub fn tray_tooltip(live: &LiveState) -> String {
-    let mut s = format!(
-        "应用使用时间 · 今日 {}",
-        format_duration(live.today_total_s)
-    );
-    if let Some(cur) = &live.current {
-        s.push_str(&format!(" · 当前 {}", cur.name));
-    } else if live.state != SessionState::Active {
-        s.push_str(" · ");
-        s.push_str(state_label(live.state, live.media_playing));
+/// 把「今日首次开始使用时刻」格式化为本地时间文本。
+///
+/// - 与 `today_day`（当前本地日历日 `YYYY-MM-DD`）同一天：`HH:MM`；
+/// - 跨日（开始日期不是今天）：附带日期 `YYYY-MM-DD HH:MM`。
+pub fn format_start_time(first_used_utc_ms: i64, today_day: &str, local_offset_sec: i32) -> String {
+    let local_ms = first_used_utc_ms.saturating_add(local_offset_sec as i64 * 1000);
+    let local_day_ms = local_ms.rem_euclid(86_400_000);
+    let hh = local_day_ms / 3_600_000;
+    let mm = (local_day_ms % 3_600_000) / 60_000;
+    let (y, m, d) = civil_from_days(local_ms.div_euclid(86_400_000));
+    let start_day = format!("{y:04}-{m:02}-{d:02}");
+    if start_day == today_day {
+        format!("{hh:02}:{mm:02}")
+    } else {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
     }
+}
+
+/// 托盘提示文本（≤ 127 字符，Windows 托盘 tooltip 上限 128）。
+///
+/// 自 1.4.0 起展示当前前台应用的今日累计与开始时间，不再展示今日合计。
+pub fn tray_tooltip(live: &LiveState) -> String {
+    let mut s = if let Some(cur) = &live.current {
+        let display = if cur.display_name.trim().is_empty() {
+            cur.name.as_str()
+        } else {
+            cur.display_name.as_str()
+        };
+        let start = format_start_time(
+            cur.today_first_used_utc_ms,
+            &live.today_day,
+            live.local_offset_sec,
+        );
+        format!(
+            "应用使用时间 · {} 今日 {} · 开始 {}",
+            display,
+            format_duration(cur.today_duration_s),
+            start
+        )
+    } else {
+        format!(
+            "应用使用时间 · {}",
+            state_label(live.state, live.media_playing)
+        )
+    };
     if s.chars().count() > 120 {
         let truncated: String = s.chars().take(117).collect();
-        format!("{truncated}...")
-    } else {
-        s
+        s = format!("{truncated}...");
     }
+    s
 }
 
 /// 主列表排序键。
@@ -501,8 +540,39 @@ mod tests {
     }
 
     #[test]
+    fn start_time_formatting() {
+        const OFFSET: i32 = 8 * 3600;
+        // 2026-12-31 00:00:00 +08:00（UTC 2026-12-30 16:00）
+        const T0_LOCAL_MS: i64 = 1_798_646_400_000;
+        // 同一天：HH:MM
+        let start = T0_LOCAL_MS + (9 * 3600 + 5 * 60) * 1000;
+        assert_eq!(format_start_time(start, "2026-12-31", OFFSET), "09:05");
+        // 跨日（开始日期早于今天）：带日期
+        let prev_day = T0_LOCAL_MS - 2 * 3600 * 1000; // 2026-12-30 22:00 +08:00
+        assert_eq!(
+            format_start_time(prev_day, "2026-12-31", OFFSET),
+            "2026-12-30 22:00"
+        );
+        // 跨年同样带完整日期
+        let cross_year = T0_LOCAL_MS - 60 * 1000; // 2026-12-30 23:59 +08:00
+        assert_eq!(
+            format_start_time(cross_year, "2027-01-01", OFFSET),
+            "2026-12-30 23:59"
+        );
+        // 零点边界
+        assert_eq!(
+            format_start_time(T0_LOCAL_MS, "2026-12-31", OFFSET),
+            "00:00"
+        );
+    }
+
+    #[test]
     fn tooltip_and_secondary_text() {
+        const OFFSET: i32 = 8 * 3600;
+        const T0_LOCAL_MS: i64 = 1_798_646_400_000;
         let mut live = LiveState::default();
+        live.today_day = "2026-12-31".into();
+        live.local_offset_sec = OFFSET;
         live.today_total_s = 3725;
         live.current = Some(CurrentProcessInfo {
             name: "chrome.exe".into(),
@@ -510,13 +580,14 @@ mod tests {
             display_name: "Google Chrome".into(),
             group_kind: ProcessGroupKind::App,
             group_label: Some("Google Chrome".into()),
-            started_wall_utc_ms: 0,
-            elapsed_s: 10,
-            today_duration_s: 120,
+            today_duration_s: 3725,
+            today_first_used_utc_ms: T0_LOCAL_MS + (9 * 3600 + 5 * 60) * 1000,
         });
         let tip = tray_tooltip(&live);
         assert!(tip.contains("1h 02m 05s"));
-        assert!(tip.contains("chrome.exe"));
+        assert!(tip.contains("Google Chrome"));
+        assert!(tip.contains("09:05"));
+        assert!(!tip.contains("今日合计"));
 
         let mut r = row(
             "chrome.exe",

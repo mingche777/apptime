@@ -1,13 +1,14 @@
 //! 运行时核心：把采集状态机、今日实时累计与存储写入器接在一起（v1.3.0 多进程并行口径）。
 //!
-//! - `TodayLedger`：今日各进程已关闭片段累计（启动时从 `daily_process_stat` 载入基线，
-//!   运行中叠加新关闭片段；跨日自动切换到新一天）；同一时段多个进程片段可重叠，
-//!   因此账本合计/今日总时长可能大于实际经过时间；
+//! - `TodayLedger`：今日各进程已关闭片段累计与**今日首次开始使用时刻**（启动时从
+//!   `daily_process_stat` / `usage_session` 载入基线，运行中叠加新关闭片段；跨日自动切换到新一天）；
+//!   同一时段多个进程片段可重叠，因此账本合计可能大于实际经过时间；
 //! - `TrackerCore`：接收采样（由 `WindowsCollector` + 进程快照或测试驱动），按"运行即计入"
 //!   过滤系统/排除进程后，为所有正在运行的用户进程并行累计，产出片段写入 `StorageWriter`，
-//!   维护 `LiveState`（当前前台进程展示、今日总时长、全部运行进程的实时时长列）。
+//!   维护 `LiveState`（当前前台应用展示、全部运行进程的实时时长列）。
 //!
-//! 本模块不直接调用 Win32（除类型定义外），可用假采样序列做确定性测试。
+//! 自 1.4.0 起界面主位置展示当前前台应用的**今日累计时长**与**今日首次开始使用时刻**：
+//! 切换前台只切换展示对象，不重置也不停止累计（后台运行期间今日累计继续增长）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,10 +31,12 @@ pub struct TodayLedger {
     pub day: String,
     pub offset_sec: i32,
     totals: HashMap<String, u32>,
+    /// 今日第一次开始使用各进程的时刻（UTC 秒；取当日最早片段开始时间）。
+    first_used: HashMap<String, i64>,
 }
 
 impl TodayLedger {
-    /// 从数据库日汇总载入某日基线（用于启动时恢复今日已落库时长）。
+    /// 从数据库日汇总与当日明细载入某日基线（恢复今日已落库时长与首次开始使用时刻）。
     pub fn load(store: &Store, day: &str, offset_sec: i32) -> StorageResult<Self> {
         let mut totals: HashMap<String, u32> = HashMap::new();
         for row in store.daily_stats(day)? {
@@ -42,10 +45,22 @@ impl TodayLedger {
             let entry = totals.entry(key).or_insert(0);
             *entry = entry.saturating_add(dur);
         }
+        let mut first_used: HashMap<String, i64> = HashMap::new();
+        for (name, started_at) in store.daily_first_started_at(day)? {
+            let key = process_key(&name);
+            if key.is_empty() {
+                continue;
+            }
+            first_used
+                .entry(key)
+                .and_modify(|v| *v = (*v).min(started_at))
+                .or_insert(started_at);
+        }
         Ok(Self {
             day: day.to_string(),
             offset_sec,
             totals,
+            first_used,
         })
     }
 
@@ -54,6 +69,7 @@ impl TodayLedger {
             day: day.to_string(),
             offset_sec,
             totals: HashMap::new(),
+            first_used: HashMap::new(),
         }
     }
 
@@ -63,8 +79,31 @@ impl TodayLedger {
         *entry = entry.saturating_add(duration_s);
     }
 
+    /// 记录某进程今日首次开始使用时刻（取当日所有片段中最早的 `started_at`，UTC 秒）。
+    pub fn record_first_used(&mut self, name: &str, started_at: i64) {
+        let key = process_key(name);
+        if key.is_empty() {
+            return;
+        }
+        self.first_used
+            .entry(key)
+            .and_modify(|v| *v = (*v).min(started_at))
+            .or_insert(started_at);
+    }
+
+    /// 把一条属于当前账本日的片段计入累计并更新首次开始使用时刻。
+    pub fn add_segment(&mut self, name: &str, duration_s: u32, started_at: i64) {
+        self.add(name, duration_s);
+        self.record_first_used(name, started_at);
+    }
+
     pub fn get(&self, name: &str) -> u32 {
         self.totals.get(&process_key(name)).copied().unwrap_or(0)
+    }
+
+    /// 今日第一次开始使用该进程的时刻（UTC 秒）；今日尚无记录时为 None。
+    pub fn first_used_for(&self, name: &str) -> Option<i64> {
+        self.first_used.get(&process_key(name)).copied()
     }
 
     /// 今日各进程累计之和（允许重叠，可能超过实际经过时间）。
@@ -232,12 +271,12 @@ impl TrackerCore {
             closed.extend(self.machine.finish(sample.at, EndReason::DayBoundary));
 
             // 跨日切片中属于新一天的时长先记下，待新账本载入后补入（写缓冲尚未落库）
-            let mut new_day_adds: Vec<(String, u32)> = Vec::new();
+            let mut new_day_adds: Vec<(String, u32, i64)> = Vec::new();
             for seg in closed {
                 if seg.day == old_day {
                     self.ledger.add(&seg.process_name, seg.duration_s);
                 } else if seg.day == sample_day {
-                    new_day_adds.push((seg.process_name.clone(), seg.duration_s));
+                    new_day_adds.push((seg.process_name.clone(), seg.duration_s, seg.started_at));
                 }
                 if let Err(e) = self.writer.push(seg) {
                     if first_err.is_none() {
@@ -259,8 +298,8 @@ impl TrackerCore {
                     }
                 }
             }
-            for (name, dur) in new_day_adds {
-                self.ledger.add(&name, dur);
+            for (name, dur, started_at) in new_day_adds {
+                self.ledger.add_segment(&name, dur, started_at);
             }
 
             let segs = self.machine.observe_running(sample, &running);
@@ -295,14 +334,22 @@ impl TrackerCore {
     }
 
     /// 更新当前前台且参与计时的进程（用于界面展示与高亮；系统进程/排除项不展示为当前）。
+    ///
+    /// 锁屏 / 休眠 / 手动暂停期间保持当前前台应用显示不变（其今日累计在暂停计时期间不增长）；
+    /// `Foreground::Unknown` 视为噪声沿用上一个当前应用（本工具自身面板被前置时由采集器映射为
+    /// `Unknown`，避免打开本工具面板时把当前应用切成本工具或清空）。
     fn update_foreground(&mut self, sample: &Sample) {
-        let prev_key = self.current_fg.as_ref().map(|(_, n)| process_key(n));
+        if sample.locked || sample.suspended || self.machine.state() == SessionState::Paused {
+            return;
+        }
         let next = match &sample.foreground {
             Foreground::Process { pid, name } if self.resolver.is_timed_name(name) => {
                 Some((*pid, name.clone()))
             }
+            Foreground::Unknown => return,
             _ => None,
         };
+        let prev_key = self.current_fg.as_ref().map(|(_, n)| process_key(n));
         let next_key = next.as_ref().map(|(_, n)| process_key(n));
         if next_key != prev_key {
             self.last_switch_wall_ms = sample.wall_utc_ms;
@@ -313,7 +360,8 @@ impl TrackerCore {
     fn apply_segments(&mut self, segs: Vec<UsageSegment>, first_err: &mut Option<StorageError>) {
         for seg in segs {
             if seg.day == self.ledger.day {
-                self.ledger.add(&seg.process_name, seg.duration_s);
+                self.ledger
+                    .add_segment(&seg.process_name, seg.duration_s, seg.started_at);
             }
             if let Err(e) = self.writer.push(seg) {
                 if first_err.is_none() {
@@ -436,32 +484,34 @@ impl TrackerCore {
 
     /// 构建并发布一份实时状态快照（供 UI 读取）。
     ///
-    /// 所有打开中的进程片段都按 `now_mono` 叠加实时秒数（同一时段可同时增长），
-    /// 今日总时长为各进程累计之和。
+    /// 所有打开中的进程片段都按 `now_mono` 叠加实时秒数（同一时段可同时增长）；
+    /// `current` 提供当前前台应用的今日累计（含实时值）与今日首次开始使用时刻。
     pub fn publish_live(&mut self, now_mono: MonoTime, now_wall_ms: i64) -> Arc<LiveState> {
         let state = self.machine.state();
         let media_playing = self.machine.media_confirmed();
         let open_elapsed = self.machine.open_elapsed_s_map(now_mono);
 
         let current_info: Option<CurrentProcessInfo> =
-            self.current_fg.as_ref().and_then(|(pid, name)| {
+            self.current_fg.as_ref().map(|(pid, name)| {
                 let key = process_key(name);
-                let elapsed_s = *open_elapsed.get(&key)?;
+                let active = open_elapsed.get(&key).copied().unwrap_or(0);
                 let c = self.resolver.classify(name, true);
-                let today = self.ledger.get(name).saturating_add(elapsed_s);
-                Some(CurrentProcessInfo {
+                let today = self.ledger.get(name).saturating_add(active);
+                let first_used_utc_ms = self
+                    .ledger
+                    .first_used_for(name)
+                    .map(|s| s.saturating_mul(1000))
+                    .or_else(|| self.machine.started_wall_utc_ms_for(name))
+                    .unwrap_or(now_wall_ms);
+                CurrentProcessInfo {
                     name: name.clone(),
                     pid: *pid,
                     display_name: c.display_name,
                     group_kind: c.group_kind,
                     group_label: c.group_label,
-                    started_wall_utc_ms: self
-                        .machine
-                        .started_wall_utc_ms_for(name)
-                        .unwrap_or(now_wall_ms),
-                    elapsed_s,
                     today_duration_s: today,
-                })
+                    today_first_used_utc_ms: first_used_utc_ms,
+                }
             });
         let current_key = current_info.as_ref().map(|c| process_key(&c.name));
 
@@ -502,6 +552,7 @@ impl TrackerCore {
             media_playing,
             current: current_info,
             today_day: self.ledger.day.clone(),
+            local_offset_sec: self.last_offset_sec,
             today_total_s: self.ledger.total().saturating_add(open_total),
             processes: self.rows.clone(),
             metrics_updated_wall_ms: self.metrics_updated_wall_ms,
